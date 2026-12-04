@@ -1,7 +1,7 @@
 #!/bin/bash
 # ==============================================================================
 # MULTI-ARR SMART QUEUE CLEANER & AUTO-IMPORTER (Unraid User Scripts)
-# VERSION: v0.12
+# VERSION: v0.14
 # Supports: Radarr, Sonarr, Lidarr, Chaptarr, Readarr, Whisparr (multiple instances)
 # ==============================================================================
 
@@ -9,7 +9,7 @@
 ### 1. USER CONFIGURATION
 ### ----------------------------------------------------------------------------
 
-SCRIPT_VERSION="v0.12"
+SCRIPT_VERSION="v0.14"
 LOG_FILE="/mnt/user/appdata/other/scripts/arrs/arr_queue_cleaner.log"
 MAX_LOG_LINES=2000
 
@@ -50,30 +50,35 @@ ARR_INSTANCES=(
 #   IGNORE               -> Leave untouched
 
 QUEUE_RULES=(
-  # 1. Not an upgrade -> just remove cleanly without blocklisting
+  # 1. Not an upgrade / file already exists on disk -> remove cleanly without blocklisting
   "not_cf_upgrade        :: Y :: *                                             :: 0  :: Not a Custom Format upgrade|Not an upgrade for existing                     :: REMOVE"
+  "dest_already_exists   :: Y :: chaptarr,readarr                               :: 0  :: Import failed: Destination .* already exists                          :: REMOVE"
 
   # 2. Ambiguous title / series / artist / book / ID match -> auto-import using the exact ID Arr grabbed it for
   "multiple_match        :: Y :: radarr,sonarr,lidarr,chaptarr,readarr :: 0  :: Unable to import automatically, found multiple                             :: AUTO_IMPORT"
-  "title_mismatch        :: Y :: radarr,sonarrlidarr,chaptarr         :: 0  :: Title mismatch; automatic import is not possible                           :: AUTO_IMPORT"
+  "title_mismatch        :: Y :: radarr,sonarr,lidarr,chaptarr         :: 0  :: Title mismatch; automatic import is not possible                           :: AUTO_IMPORT"
   "matched_by_id         :: Y :: radarr,sonarr,lidarr,chaptarr         :: 0  :: Matched to (series|movie|artist|album|author|book) by ID                 :: AUTO_IMPORT"
 
   # 2b. Chaptarr/Readarr split:
   #     - Same book title across duplicate metadata editions (e.g., Goodreads vs Hardcover) -> AUTO_IMPORT
-  #     - Different book title / omnibus anthology -> BLOCKLIST_AND_SEARCH
+  #     - Different book title / omnibus anthology / trainpack / CF rejection -> BLOCKLIST_AND_SEARCH
   "book_edition_mismatch :: Y :: chaptarr,readarr                               :: 0  :: grabbed for '([^']+)' \(BookId [0-9]+, [^)]+\), but import matched '\1'   :: AUTO_IMPORT"
   "book_wrong_or_omnibus :: Y :: chaptarr,readarr                               :: 0  :: Completed download was grabbed for .* but import matched                   :: BLOCKLIST_AND_SEARCH"
+  "book_rows_mismatch    :: Y :: chaptarr,readarr                               :: 0  :: Imported files do not match the grabbed book rows|Import completion could not be proven :: BLOCKLIST_AND_SEARCH"
+  "book_cf_rejected      :: Y :: chaptarr,readarr                               :: 0  :: Rejected: NO_MATCH_HOLY_GRAIL                                              :: BLOCKLIST_AND_SEARCH"
 
-  # 3. Lidarr partial / mismatched albums
-  "album_low_match       :: Y :: lidarr                                        :: 0  :: Album match is not close enough                                            :: BLOCKLIST_AND_SEARCH"
-  "missing_tracks        :: N :: lidarr                                        :: 24 :: Has missing tracks                                                         :: BLOCKLIST_AND_SEARCH"
+  # 3. Lidarr partial, mismatched, or loose single-file albums
+  "album_low_match       :: Y :: lidarr                                        :: 0  :: Album match is not close enough|Worst track match:                         :: BLOCKLIST_AND_SEARCH"
+  "missing_tracks        :: Y :: lidarr                                        :: 0  :: Has missing tracks|Has unmatched tracks                                    :: BLOCKLIST_AND_SEARCH"
+  "lidarr_no_album       :: Y :: lidarr                                        :: 0  :: Couldn't find similar album for                                            :: BLOCKLIST_AND_SEARCH"
 
   # 4. Invalid season/episode or DVD-vs-aired mismatch
   "invalid_ep_recent     :: Y :: sonarr                                        :: 0  :: Invalid season or episode                                                  :: IGNORE"
   "invalid_ep_stale      :: N :: sonarr                                        :: 48 :: Invalid season or episode                                                  :: REMOVE"
   "unexpected_ep         :: Y :: sonarr                                        :: 24 :: was unexpected considering the .* folder name                              :: BLOCKLIST_AND_SEARCH"
 
-  # 5. Missing movie/episodes / empty / sample-only releases
+  # 5. Missing movie/episodes / empty / sample-only / unsupported multi-part releases
+  "multipart_file        :: Y :: radarr                               :: 0  :: suspected multi-part file                                                  :: BLOCKLIST_AND_SEARCH"
   "item_not_found        :: Y :: *                                             :: 48 :: was not found in the grabbed release|Episodes not imported                 :: BLOCKLIST_AND_SEARCH"
   "no_eligible_files     :: Y :: *                                             :: 48 :: No files found are eligible for import                                     :: BLOCKLIST_AND_SEARCH"
   "sample_indeterminate  :: Y :: *                                             :: 0  :: Unable to determine if file is a sample                                    :: BLOCKLIST_AND_SEARCH"
@@ -433,6 +438,7 @@ process_instance() {
   local SEEN_Q_IDS="|"
   local SEEN_IMPORT_DL_IDS="|"
   local SEEN_IMPORT_TARGETS="|"
+  local SEEN_DELETE_DL_IDS="|"
 
   while IFS= read -r B64_ITEM; do
     [[ -z "$B64_ITEM" ]] && continue
@@ -498,7 +504,6 @@ process_instance() {
 
       if printf '%s\n' "$COMBINED_MSG" | grep -Eiq -- "$R_REGEX"; then
         if (( AGE_HOURS < R_AGE )); then
-          # Don't spam logs for young healthy items actively importing
           if [[ "$R_ID" == "stuck_import_pending" ]]; then
             ((HEALTHY_ACTIVE_COUNT++))
             HANDLED="Y"
@@ -549,50 +554,54 @@ process_instance() {
               break
             fi
             ;;
-          REMOVE)
-            if [[ "$DRY_RUN" == "Y" ]]; then
-              log_msg "INFO" "[$LABEL] [DRY RUN] [$R_ID] Would REMOVE '$TITLE' (Age: ${AGE_HOURS}h | Msg: $COMBINED_MSG)"
-            else
-              local CODE
-              CODE=$(execute_queue_delete "$FULL_URL" "$API_VER" "$API_KEY" "$Q_ID" "false" "true")
-              log_msg "SUCCESS" "[$LABEL] [$R_ID] REMOVED '$TITLE' (HTTP $CODE)"
+          REMOVE|REMOVE_AND_SEARCH|BLOCKLIST_AND_SEARCH|BLOCKLIST_ONLY)
+            if [[ -n "$DOWNLOAD_ID" && "$DOWNLOAD_ID" != "null" && "$SEEN_DELETE_DL_IDS" == *"|${DOWNLOAD_ID}|"* ]]; then
+              [[ "${LOG_ALL_DECISIONS^^}" == "Y" ]] && \
+                log_msg "INFO" "[$LABEL] [$R_ID] SKIPPED duplicate queue row for '$TITLE' (downloadId already deleted)"
+              HANDLED="Y"
+              break
             fi
-            ((ACTION_COUNT++))
-            HANDLED="Y"
-            break
-            ;;
-          REMOVE_AND_SEARCH)
-            if [[ "$DRY_RUN" == "Y" ]]; then
-              log_msg "INFO" "[$LABEL] [DRY RUN] [$R_ID] Would REMOVE + RE-SEARCH '$TITLE' (Age: ${AGE_HOURS}h | Msg: $COMBINED_MSG)"
-            else
-              local CODE
-              CODE=$(execute_queue_delete "$FULL_URL" "$API_VER" "$API_KEY" "$Q_ID" "false" "false")
-              log_msg "SUCCESS" "[$LABEL] [$R_ID] REMOVED + RE-SEARCHED '$TITLE' (HTTP $CODE)"
-            fi
-            ((ACTION_COUNT++))
-            HANDLED="Y"
-            break
-            ;;
-          BLOCKLIST_AND_SEARCH)
-            if [[ "$DRY_RUN" == "Y" ]]; then
-              log_msg "INFO" "[$LABEL] [DRY RUN] [$R_ID] Would BLOCKLIST + RE-SEARCH '$TITLE' (Age: ${AGE_HOURS}h | Msg: $COMBINED_MSG)"
-            else
-              local CODE
-              CODE=$(execute_queue_delete "$FULL_URL" "$API_VER" "$API_KEY" "$Q_ID" "true" "false")
-              log_msg "SUCCESS" "[$LABEL] [$R_ID] BLOCKLISTED + RE-SEARCHED '$TITLE' (HTTP $CODE)"
-            fi
-            ((ACTION_COUNT++))
-            HANDLED="Y"
-            break
-            ;;
-          BLOCKLIST_ONLY)
-            if [[ "$DRY_RUN" == "Y" ]]; then
-              log_msg "INFO" "[$LABEL] [DRY RUN] [$R_ID] Would BLOCKLIST (no re-search) '$TITLE' (Age: ${AGE_HOURS}h | Msg: $COMBINED_MSG)"
-            else
-              local CODE
-              CODE=$(execute_queue_delete "$FULL_URL" "$API_VER" "$API_KEY" "$Q_ID" "true" "true")
-              log_msg "SUCCESS" "[$LABEL] [$R_ID] BLOCKLISTED '$TITLE' (HTTP $CODE)"
-            fi
+
+            case "$R_ACT" in
+              REMOVE)
+                if [[ "$DRY_RUN" == "Y" ]]; then
+                  log_msg "INFO" "[$LABEL] [DRY RUN] [$R_ID] Would REMOVE '$TITLE' (Age: ${AGE_HOURS}h | Msg: $COMBINED_MSG)"
+                else
+                  local CODE
+                  CODE=$(execute_queue_delete "$FULL_URL" "$API_VER" "$API_KEY" "$Q_ID" "false" "true")
+                  log_msg "SUCCESS" "[$LABEL] [$R_ID] REMOVED '$TITLE' (HTTP $CODE)"
+                fi
+                ;;
+              REMOVE_AND_SEARCH)
+                if [[ "$DRY_RUN" == "Y" ]]; then
+                  log_msg "INFO" "[$LABEL] [DRY RUN] [$R_ID] Would REMOVE + RE-SEARCH '$TITLE' (Age: ${AGE_HOURS}h | Msg: $COMBINED_MSG)"
+                else
+                  local CODE
+                  CODE=$(execute_queue_delete "$FULL_URL" "$API_VER" "$API_KEY" "$Q_ID" "false" "false")
+                  log_msg "SUCCESS" "[$LABEL] [$R_ID] REMOVED + RE-SEARCHED '$TITLE' (HTTP $CODE)"
+                fi
+                ;;
+              BLOCKLIST_AND_SEARCH)
+                if [[ "$DRY_RUN" == "Y" ]]; then
+                  log_msg "INFO" "[$LABEL] [DRY RUN] [$R_ID] Would BLOCKLIST + RE-SEARCH '$TITLE' (Age: ${AGE_HOURS}h | Msg: $COMBINED_MSG)"
+                else
+                  local CODE
+                  CODE=$(execute_queue_delete "$FULL_URL" "$API_VER" "$API_KEY" "$Q_ID" "true" "false")
+                  log_msg "SUCCESS" "[$LABEL] [$R_ID] BLOCKLISTED + RE-SEARCHED '$TITLE' (HTTP $CODE)"
+                fi
+                ;;
+              BLOCKLIST_ONLY)
+                if [[ "$DRY_RUN" == "Y" ]]; then
+                  log_msg "INFO" "[$LABEL] [DRY RUN] [$R_ID] Would BLOCKLIST (no re-search) '$TITLE' (Age: ${AGE_HOURS}h | Msg: $COMBINED_MSG)"
+                else
+                  local CODE
+                  CODE=$(execute_queue_delete "$FULL_URL" "$API_VER" "$API_KEY" "$Q_ID" "true" "true")
+                  log_msg "SUCCESS" "[$LABEL] [$R_ID] BLOCKLISTED '$TITLE' (HTTP $CODE)"
+                fi
+                ;;
+            esac
+
+            [[ -n "$DOWNLOAD_ID" && "$DOWNLOAD_ID" != "null" ]] && SEEN_DELETE_DL_IDS="${SEEN_DELETE_DL_IDS}${DOWNLOAD_ID}|"
             ((ACTION_COUNT++))
             HANDLED="Y"
             break
