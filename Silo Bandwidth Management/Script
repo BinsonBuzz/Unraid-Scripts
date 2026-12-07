@@ -1,19 +1,19 @@
 #!/bin/bash
 # ======================================================================================
 # SCRIPT: Silo Adaptive Bandwidth Sentinel (Unraid User Scripts Cron Edition)
-# VERSION: v2.1
-# DESCRIPTION: Single-pass cron script executed via python:3.11-slim (stdlib only).
-#              Queries Silo native admin API (:8090), calculates active bandwidth from
-#              Silo's negotiated/source stream bitrates, logs human-readable throttling
-#              status and full stream telemetry to both User Scripts and disk, applies
-#              staggered bitrate caps (Mobile -> Tablet -> Web -> TV), and terminates
-#              excess streams above the critical threshold while excluding local LAN,
-#              Owner/Admin accounts, and VIP Access Group 5.
+# VERSION: v2.2
+# DESCRIPTION: Single-pass cron script executed via python:3.11-slim. Uses Silo's
+#              negotiated stream bitrates, applies staggered remote bitrate caps
+#              (Mobile -> Tablet -> Web -> TV) across configurable thresholds,
+#              terminates excess streams above the critical limit, and sends a
+#              Discord alert (via Unraid's notification agent) whenever throttling
+#              or stream termination actions are taken.
 # ======================================================================================
 
 SCRIPT_DIR="/mnt/cache/appdata/other/scripts/silo"
 PY_SCRIPT="$SCRIPT_DIR/silo_bandwidth_sentinel.py"
 STATE_FILE="$SCRIPT_DIR/sentinel_state.json"
+ALERT_FILE="$SCRIPT_DIR/pending_discord_alert.json"
 LOG_FILE="$SCRIPT_DIR/bandwidth_sentinel.log"
 LOCKFILE="/var/run/silo_bandwidth_sentinel.lock"
 
@@ -21,8 +21,15 @@ LOCKFILE="/var/run/silo_bandwidth_sentinel.lock"
 # --- USER CONFIGURATION ---
 # ======================================================================================
 SILO_URL="http://192.168.1.1:8090"          # Native Silo API URL (port 8090)
-SILO_API_KEY="YOUR_UNSCOPED_ADMIN_API_KEY"  # Keep your active unscoped Admin API key
+SILO_API_KEY="YOUR_UNSCOPED_ADMIN_API_KEY"  # Must be an unscoped Admin API key
 VIP_GROUP_ID="5"                            # Access Group ID excluded from throttling/kills
+
+# --- DISCORD ALERTING ---
+# Leave DISCORD_WEBHOOK_URL blank ("") to route via Unraid's native notification agent
+# (the same Discord channel used by your other Unraid scripts).
+# Optionally paste a direct Discord webhook URL to post directly instead.
+ENABLE_DISCORD_ALERTS="true"                # "true" or "false"
+DISCORD_WEBHOOK_URL=""                      # Optional direct webhook override
 
 # --- BANDWIDTH STAGE THRESHOLDS (Total Remote Bitrate in Mbps) ---
 STAGE1_MIN_MBPS="60.0"                      # Stage 1: Cap Mobile
@@ -58,7 +65,7 @@ if ! flock -n 9; then
 fi
 echo $$ >&9
 
-# --- WRITE PYTHON SCRIPT ---
+# --- WRITE PYTHON WORKER (STDLIB ONLY — ZERO PIP OVERHEAD) ---
 cat << 'EOF' > "$PY_SCRIPT"
 import os
 import json
@@ -73,6 +80,7 @@ SILO_URL = os.environ["SILO_URL"].rstrip("/")
 API_KEY = os.environ["SILO_API_KEY"]
 VIP_GROUP_ID = str(os.environ.get("VIP_GROUP_ID", "5"))
 STATE_FILE = os.environ["STATE_FILE"]
+ALERT_FILE = os.environ["ALERT_FILE"]
 
 STAGE1_MIN_MBPS = float(os.environ["STAGE1_MIN_MBPS"])
 STAGE2_MIN_MBPS = float(os.environ["STAGE2_MIN_MBPS"])
@@ -94,6 +102,7 @@ BASE_HEADERS = {
     "Accept": "application/json",
 }
 
+# Lower number = throttled/terminated first
 DEVICE_PRIORITY = {
     "mobile": 1,
     "tablet": 2,
@@ -109,7 +118,6 @@ logging.basicConfig(
 
 
 def api_request(method: str, path: str, payload: dict | None = None, extra_headers: dict | None = None, timeout: int = 8):
-    """Zero-dependency HTTP helper returning (status_code, headers_dict, parsed_json_or_text)."""
     url = f"{SILO_URL}{path}"
     headers = dict(BASE_HEADERS)
     if extra_headers:
@@ -118,14 +126,11 @@ def api_request(method: str, path: str, payload: dict | None = None, extra_heade
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            status = resp.getcode()
-            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-            raw = resp.read().decode("utf-8", errors="replace")
-            parsed = json.loads(raw) if raw.strip() else None
-            return status, resp_headers, parsed
+            body = resp.read().decode("utf-8", errors="replace")
+            return resp.status, dict(resp.headers), body
     except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8", errors="replace")
-        return e.code, {k.lower(): v for k, v in e.headers.items()}, raw
+        body = e.read().decode("utf-8", errors="replace") if e.fp else ""
+        return e.code, dict(e.headers) if e.headers else {}, body
     except Exception as e:
         return 0, {}, str(e)
 
@@ -157,110 +162,74 @@ def save_state(state: dict):
     os.replace(tmp_file, STATE_FILE)
 
 
-def compute_stream_mbps(session: dict) -> float:
-    """Returns Silo's negotiated/target stream bitrate (or source bitrate fallback) in Mbps."""
-    kbps = float(
-        session.get("target_bitrate_kbps")
-        or session.get("effective_bitrate_kbps")
-        or session.get("stream_bitrate_kbps")
-        or session.get("bitrate_kbps")
-        or session.get("source_bitrate_kbps")
-        or 0.0
-    )
-    return kbps / 1000.0
+def write_alert(importance: str, subject: str, message: str):
+    tmp_file = f"{ALERT_FILE}.tmp"
+    with open(tmp_file, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "importance": importance,
+                "subject": subject,
+                "message": message,
+            },
+            f,
+            indent=2,
+        )
+    os.replace(tmp_file, ALERT_FILE)
 
 
 def classify_device(session: dict) -> str:
-    """Resolves Silo client_family first, then checks TV -> Tablet -> Mobile -> Web."""
     family = str(session.get("client_family") or "").strip().lower()
-    if family in ("tv", "mobile", "tablet", "web"):
+    if family in ("tv", "tablet", "mobile", "web"):
         return family
-    if family == "desktop":
-        return "web"
 
-    platform = (session.get("device_platform") or session.get("client_platform") or "").lower()
-    device_type = (session.get("device_type") or "").lower()
-    client_name = (session.get("client_name") or session.get("device_name") or "").lower()
-    user_agent = (session.get("user_agent") or "").lower()
-    combined = f"{platform} {device_type} {client_name} {user_agent}"
+    platform = str(session.get("device_platform") or session.get("client_platform") or "").lower()
+    device_type = str(session.get("device_type") or "").lower()
+    client_name = str(session.get("client_name") or session.get("device_name") or "").lower()
+    combined = f"{platform} {device_type} {client_name}"
 
-    if any(k in combined for k in (
-        "android tv", "androidtv", "tvos", "apple tv", "appletv",
-        "fire tv", "firetv", "google tv", "googletv", "roku",
-        "tizen", "webos", "shield", "chromecast", "bravia", "tv"
-    )):
+    # Check TV before Mobile so "Android TV" / "Fire TV" never matches "android"
+    if any(k in combined for k in ("android tv", "androidtv", "appletv", "apple tv", "tvos", "roku", "tizen", "webos", "shield", "firetv", "fire tv", "tv")):
         return "tv"
-    if any(k in combined for k in ("ipad", "tablet")):
+    if any(k in combined for k in ("ipad", "ipados", "tablet")):
         return "tablet"
-    if any(k in combined for k in ("iphone", "ios", "android", "mobile", "phone")):
+    if any(k in combined for k in ("ios", "iphone", "android", "mobile")):
         return "mobile"
     return "web"
 
 
 def classify_playback_type(session: dict) -> str:
-    """Maps Silo's effective_play_method (direct, remux, direct_stream, transcode) to display labels."""
-    eff = str(session.get("effective_play_method") or "").strip().lower()
-    if eff == "direct":
-        return "Direct Play"
-    if eff == "remux":
-        return "Remux"
-    if eff == "direct_stream":
-        return "Direct Stream"
-    if eff == "transcode":
-        return "Transcode"
-
     method = str(
-        session.get("play_method")
+        session.get("effective_play_method")
+        or session.get("play_method")
         or session.get("playback_method")
         or session.get("delivery_method")
-        or session.get("stream_type")
         or ""
     ).strip().lower()
 
     if "transcode" in method:
         return "Transcode"
-    if "remux" in method:
-        return "Remux"
-    if "direct_stream" in method or "direct stream" in method:
+    if "remux" in method or "direct_stream" in method or "direct stream" in method:
         return "Direct Stream"
-    if "direct" in method:
+    if "direct" in method or "original" in method:
         return "Direct Play"
     if session.get("is_transcoding") is True:
         return "Transcode"
     if session.get("is_transcoding") is False:
         return "Direct Play"
-    return method.title() if method else "Direct Play"
+    return method.title() if method else "Unknown"
 
 
-def format_mbps(kbps: int) -> str:
-    val = kbps / 1000.0
-    return f"{int(val)}" if val.is_integer() else f"{val:.1f}"
-
-
-def describe_stage(stage: int, state: dict) -> str:
-    """Returns a human-readable traffic management status string."""
-    m_mbps = format_mbps(CAP_MOBILE_KBPS)
-    t_mbps = format_mbps(CAP_TABLET_KBPS)
-    w_mbps = format_mbps(CAP_WEB_KBPS)
-    tv_mbps = format_mbps(CAP_TV_KBPS)
-
-    if stage == 0:
-        if state.get("capped_users"):
-            remaining = max(1, DEESCALATE_RUNS_REQUIRED - int(state.get("below_stage_streak", 0)))
-            unit = "run" if remaining == 1 else "runs"
-            return f"No throttling (Cooling down — clearing caps in {remaining} {unit})"
-        return "No throttling (Normal)"
-    if stage == 1:
-        return f"Mobiles throttled ({m_mbps} Mbps)"
-    if stage == 2:
-        if m_mbps == t_mbps:
-            return f"Mobiles & Tablets throttled ({m_mbps} Mbps)"
-        return f"Mobiles ({m_mbps} Mbps) & Tablets ({t_mbps} Mbps) throttled"
-    if stage == 3:
-        if m_mbps == t_mbps == w_mbps:
-            return f"Mobiles, Tablets & Web ({w_mbps} Mbps) + TVs ({tv_mbps} Mbps) throttled"
-        return f"Mobiles ({m_mbps}), Tablets ({t_mbps}), Web ({w_mbps}) + TVs ({tv_mbps} Mbps) throttled"
-    return "All tiers throttled + Terminating excess stream"
+def get_negotiated_kbps(session: dict) -> float:
+    for key in ("target_bitrate_kbps", "bitrate_kbps", "source_bitrate_kbps", "stream_bitrate_kbps"):
+        val = session.get(key)
+        if val is not None:
+            try:
+                num = float(val)
+                if num > 0:
+                    return num
+            except (TypeError, ValueError):
+                pass
+    return 0.0
 
 
 def get_user_info(user_id: str, session_username: str, state: dict) -> tuple[bool, str]:
@@ -270,59 +239,75 @@ def get_user_info(user_id: str, session_username: str, state: dict) -> tuple[boo
     if user_id in exempt_cache and user_id in name_cache:
         return exempt_cache[user_id], name_cache[user_id]
 
-    status, _, data = api_request("GET", f"/api/v2/admin/users/{user_id}")
-    if status == 200 and isinstance(data, dict):
-        gid = str(data.get("access_group_id") or "")
-        role = str(data.get("role") or "").lower()
-        uname = data.get("username") or session_username or user_id
-        is_privileged = bool(
-            data.get("is_owner")
-            or data.get("is_admin")
-            or role in ("owner", "admin", "administrator")
-        )
-        exempt = is_privileged or (gid == VIP_GROUP_ID)
-        exempt_cache[user_id] = exempt
-        name_cache[user_id] = uname
-        return exempt, uname
+    status, _, body = api_request("GET", f"/api/v2/admin/users/{user_id}", timeout=5)
+    if status == 200:
+        try:
+            data = json.loads(body)
+            gid = str(data.get("access_group_id") or "")
+            role = str(data.get("role") or "").lower()
+            username = str(data.get("username") or session_username or user_id)
+            is_privileged = bool(
+                data.get("is_owner")
+                or data.get("is_admin")
+                or role in ("owner", "admin", "administrator")
+            )
+            exempt = is_privileged or (gid == VIP_GROUP_ID)
+            exempt_cache[user_id] = exempt
+            name_cache[user_id] = username
+            if exempt:
+                logging.info(
+                    f"Account {username} (id={user_id}, role={role or 'n/a'}, group={gid or 'none'}) marked EXEMPT."
+                )
+            return exempt, username
+        except Exception as e:
+            logging.warning(f"Failed parsing user {user_id}: {e}")
+    else:
+        logging.warning(f"Failed fetching user {user_id} (HTTP {status})")
 
-    logging.warning(f"Could not fetch user {user_id} (HTTP {status}): {data}")
-    return False, (session_username or user_id)
+    fallback_name = session_username or user_id
+    name_cache[user_id] = fallback_name
+    return False, fallback_name
 
 
-def set_user_bitrate_cap(user_id: str, username: str, cap_kbps: int | None, state: dict):
+def set_user_bitrate_cap(user_id: str, display_name: str, cap_kbps: int | None, state: dict) -> bool:
+    """Updates max_remote_stream_bitrate_kbps via GET + ETag If-Match PUT. Returns True if changed."""
     capped = state["capped_users"]
     if capped.get(user_id) == cap_kbps:
-        return
+        return False
 
-    status, headers, _ = api_request("GET", f"/api/v2/admin/users/{user_id}")
+    status, headers, _ = api_request("GET", f"/api/v2/admin/users/{user_id}", timeout=5)
     if status != 200:
-        logging.warning(f"GET user {username} ({user_id}) failed with HTTP {status}")
-        return
-    etag = headers.get("etag")
+        return False
+
+    etag = headers.get("ETag") or headers.get("etag")
     if not etag:
-        logging.warning(f"No ETag returned for user {username} ({user_id})")
-        return
+        return False
 
     put_status, _, put_body = api_request(
         "PUT",
         f"/api/v2/admin/users/{user_id}",
         payload={"max_remote_stream_bitrate_kbps": cap_kbps},
         extra_headers={"If-Match": etag},
+        timeout=5,
     )
     if put_status in (200, 204):
         if cap_kbps is None:
             capped.pop(user_id, None)
         else:
             capped[user_id] = cap_kbps
-        label = f"{cap_kbps} kbps" if cap_kbps is not None else "UNLIMITED (inherited)"
-        logging.info(f"[ACTION] Updated {username} ({user_id}) remote bitrate cap -> {label}")
+        label = f"{cap_kbps} kbps ({cap_kbps / 1000:.1f} Mbps)" if cap_kbps is not None else "UNLIMITED (inherited)"
+        logging.info(f"[ACTION] Updated {display_name} ({user_id}) remote bitrate cap -> {label}")
+        return True
+    elif put_status == 412:
+        logging.debug(f"ETag conflict updating {display_name} ({user_id}); will retry next run.")
     else:
-        logging.warning(f"Failed setting cap on {username} (HTTP {put_status}): {put_body}")
+        logging.warning(f"Failed updating cap for {display_name} ({user_id}) (HTTP {put_status}): {put_body[:200]}")
+    return False
 
 
 def next_seq(session_id: str, state: dict) -> int:
     seqs = state["session_seq"]
-    seq = seqs.get(session_id, 0) + 1
+    seq = int(seqs.get(session_id, 0)) + 1
     seqs[session_id] = seq
     return seq
 
@@ -339,163 +324,150 @@ def message_and_terminate(session_id: str, username: str, dev_class: str, mbps: 
         "title": "Shepflix Bandwidth Limit",
         "message": notice,
     }
-    api_request("POST", f"/api/v2/admin/sessions/{session_id}/message", payload=msg_payload)
+    api_request("POST", f"/api/v2/admin/sessions/{session_id}/message", payload=msg_payload, timeout=5)
     time.sleep(2)
 
-    term_payload = {
-        "reason": notice,
-    }
-    status, _, body = api_request("POST", f"/api/v2/admin/sessions/{session_id}/terminate", payload=term_payload)
-    if status in (200, 204):
+    term_status, _, term_body = api_request(
+        "POST",
+        f"/api/v2/admin/sessions/{session_id}/terminate",
+        payload={"reason": notice},
+        timeout=5,
+    )
+    if term_status in (200, 204):
         state["runs_since_last_kill"] = 0
         logging.warning(
-            f"[TERMINATE] Killed session {session_id} (user={username}, device={dev_class}, rate={mbps:.1f} Mbps)"
+            f"[STAGE 4 TERMINATE] Killed session {session_id} (user={username}, device={dev_class.upper()}, rate={mbps:.1f} Mbps)"
         )
         return True
 
-    logging.error(f"Failed terminating session {session_id} (HTTP {status}): {body}")
+    logging.error(f"Failed terminating session {session_id} (HTTP {term_status}): {term_body[:250]}")
     return False
 
 
-def log_telemetry(all_streams: list, total_all_mbps: float, total_remote_mbps: float, stage: int, state: dict):
-    status_label = describe_stage(stage, state)
-    total_count = len(all_streams)
-    if total_count == 0:
-        logging.info(f"TELEMETRY | Active Streams: 0 | Bandwidth: 0.0 Mbps (Remote: 0.0 Mbps) | {status_label}")
-        return
+def format_status_label(stage: int, state: dict) -> str:
+    m_mbps = int(CAP_MOBILE_KBPS // 1000)
+    t_mbps = int(CAP_TABLET_KBPS // 1000)
+    w_mbps = int(CAP_WEB_KBPS // 1000)
+    tv_mbps = int(CAP_TV_KBPS // 1000)
 
-    playback_counts = defaultdict(int)
-    local_count = 0
-    remote_count = 0
-    for st in all_streams:
-        playback_counts[st["playback_type"]] += 1
-        if st["is_local"]:
-            local_count += 1
-        else:
-            remote_count += 1
-
-    pb_summary = ", ".join(f"{k}: {v}" for k, v in sorted(playback_counts.items()))
-
-    tier_mbps = {"mobile": 0.0, "tablet": 0.0, "web": 0.0, "tv": 0.0, "exempt_or_local": 0.0}
-    for st in all_streams:
-        if st["is_local"] or st["is_exempt"]:
-            tier_mbps["exempt_or_local"] += st["mbps"]
-        else:
-            tier_mbps[st["dev_class"]] += st["mbps"]
-
-    user_totals = defaultdict(float)
-    user_tags = {}
-    for st in all_streams:
-        uname = st["username"]
-        user_totals[uname] += st["mbps"]
-        tags = user_tags.setdefault(uname, set())
-        if st["is_local"]:
-            tags.add("LOCAL")
-        if st["is_exempt"]:
-            tags.add("EXEMPT")
-        if st["user_id"] in state["capped_users"]:
-            tags.add(f"CAP:{state['capped_users'][st['user_id']]}k")
-
-    sorted_users = sorted(user_totals.items(), key=lambda x: x[1], reverse=True)
-    user_lines = []
-    for uname, mbps in sorted_users:
-        tag_str = f" [{'/'.join(sorted(user_tags[uname]))}]" if user_tags[uname] else ""
-        user_lines.append(f"{uname}: {mbps:.1f} Mbps{tag_str}")
-
-    largest = max(all_streams, key=lambda x: x["mbps"])
-    loc_label = "Local" if largest["is_local"] else "Remote"
-
-    logging.info("=" * 72)
-    logging.info(f"STREAMS   : {total_count} total ({remote_count} Remote, {local_count} Local) | {pb_summary}")
-    logging.info(f"BANDWIDTH : {total_all_mbps:.1f} Mbps Total | {total_remote_mbps:.1f} Mbps Remote | {status_label}")
-    logging.info(
-        f"BY TIER   : Mobile: {tier_mbps['mobile']:.1f} | Tablet: {tier_mbps['tablet']:.1f} | "
-        f"Web: {tier_mbps['web']:.1f} | TV: {tier_mbps['tv']:.1f} | Exempt/Local: {tier_mbps['exempt_or_local']:.1f} Mbps"
-    )
-    logging.info(f"BY USER   : {' | '.join(user_lines)}")
-    logging.info(
-        f"LARGEST   : {largest['mbps']:.1f} Mbps — {largest['username']} "
-        f"({largest['dev_class'].upper()} / {largest['device_label']}, {largest['playback_type']}, {loc_label})"
-    )
-    logging.info("=" * 72)
+    if stage == 0:
+        if state["capped_users"]:
+            rem = max(1, DEESCALATE_RUNS_REQUIRED - int(state["below_stage_streak"]))
+            return f"No throttling (Cooling down — clearing caps in {rem} run{'s' if rem != 1 else ''})"
+        return "No throttling (Normal)"
+    if stage == 1:
+        return f"Mobiles throttled ({m_mbps} Mbps)"
+    if stage == 2:
+        if m_mbps == t_mbps:
+            return f"Mobiles & Tablets throttled ({m_mbps} Mbps)"
+        return f"Mobiles ({m_mbps} Mbps) & Tablets ({t_mbps} Mbps) throttled"
+    if stage == 3:
+        if m_mbps == t_mbps == w_mbps:
+            return f"Mobiles, Tablets & Web ({m_mbps} Mbps) + TVs ({tv_mbps} Mbps) throttled"
+        return f"Mobiles ({m_mbps} Mbps), Tablets ({t_mbps} Mbps), Web ({w_mbps} Mbps) & TVs ({tv_mbps} Mbps) throttled"
+    return "All tiers throttled + Terminating excess stream"
 
 
 def run_once():
+    if os.path.exists(ALERT_FILE):
+        try:
+            os.remove(ALERT_FILE)
+        except OSError:
+            pass
+
     state = load_state()
     state["runs_since_last_kill"] = int(state.get("runs_since_last_kill", KILL_COOLDOWN_RUNS)) + 1
 
+    actions_taken = []
+    had_termination = False
+
     try:
-        status, _, data = api_request("GET", "/api/v2/admin/sessions")
-        if status != 200 or data is None:
-            logging.error(f"Failed querying Silo sessions at {SILO_URL} (HTTP {status}): {data}")
+        status, _, body = api_request("GET", "/api/v2/admin/sessions", timeout=8)
+        if status != 200:
+            logging.warning(f"Sessions endpoint returned HTTP {status}")
             save_state(state)
             return
 
+        data = json.loads(body)
         sessions = data if isinstance(data, list) else data.get("items", data.get("sessions", []))
-        active_sessions = [
-            s for s in sessions
-            if str(s.get("state") or s.get("status") or "playing").lower() != "stopped"
-        ]
 
         active_session_ids = set()
-        all_streams = []
-        eligible_sessions = []
         total_all_mbps = 0.0
         total_remote_mbps = 0.0
+        remote_count = 0
+        local_count = 0
 
-        for s in active_sessions:
+        tier_mbps = defaultdict(float)
+        user_mbps = defaultdict(float)
+        playback_counts = defaultdict(int)
+        stream_records = []
+        eligible_sessions = []
+
+        for s in sessions:
             sid = str(s.get("id") or s.get("session_id") or "")
             if sid:
                 active_session_ids.add(sid)
 
-            is_local = (s.get("stream_location") == "local")
-            stream_mbps = compute_stream_mbps(s)
+            loc_raw = str(s.get("stream_location") or "").strip().lower()
+            is_local = (loc_raw == "local") or (s.get("is_local") is True)
+            if is_local:
+                local_count += 1
+            else:
+                remote_count += 1
 
-            total_all_mbps += stream_mbps
+            kbps = get_negotiated_kbps(s)
+            mbps = kbps / 1000.0
+            total_all_mbps += mbps
             if not is_local:
-                total_remote_mbps += stream_mbps
-
-            raw_auth_id = str(s.get("auth_user_id") or "")
-            raw_uid = str(s.get("user_id") or "")
-            account_id = raw_auth_id if (raw_auth_id and raw_auth_id != "0") else (raw_uid if raw_uid != "0" else "")
-            raw_uname = str(s.get("username") or raw_uid or account_id or "Unknown")
-
-            is_exempt, display_uname = (
-                get_user_info(account_id, raw_uname, state) if account_id else (True, raw_uname)
-            )
+                total_remote_mbps += mbps
 
             dev_class = classify_device(s)
             pb_type = classify_playback_type(s)
-            device_label = (
-                s.get("device_name")
-                or s.get("client_name")
-                or s.get("device_platform")
-                or dev_class
-            )
+            playback_counts[pb_type] += 1
 
-            stream_record = {
+            raw_uid = str(s.get("auth_user_id") or s.get("user_id") or "").strip()
+            sess_uname = str(s.get("username") or "").strip()
+
+            if raw_uid and raw_uid != "0":
+                exempt, display_name = get_user_info(raw_uid, sess_uname, state)
+            else:
+                exempt = False
+                display_name = sess_uname or "Unknown"
+
+            user_mbps[display_name] += mbps
+
+            if is_local or exempt:
+                tier_mbps["exempt_local"] += mbps
+            else:
+                tier_mbps[dev_class] += mbps
+
+            client_label = str(s.get("client_name") or s.get("device_name") or s.get("device_platform") or dev_class)
+            stream_records.append({
                 "session_id": sid,
-                "user_id": account_id,
-                "username": display_uname,
+                "user_id": raw_uid,
+                "username": display_name,
                 "dev_class": dev_class,
-                "device_label": device_label,
-                "playback_type": pb_type,
-                "priority": DEVICE_PRIORITY[dev_class],
-                "mbps": stream_mbps,
+                "client_label": client_label,
+                "pb_type": pb_type,
                 "is_local": is_local,
-                "is_exempt": is_exempt,
-                "started_at": s.get("started_at") or "",
-            }
-            all_streams.append(stream_record)
+                "exempt": exempt,
+                "mbps": mbps,
+            })
 
-            if not is_local and account_id and not is_exempt:
-                eligible_sessions.append(stream_record)
+            if not is_local and not exempt and raw_uid and raw_uid != "0":
+                eligible_sessions.append({
+                    "session_id": sid,
+                    "user_id": raw_uid,
+                    "username": display_name,
+                    "dev_class": dev_class,
+                    "client_label": client_label,
+                    "priority": DEVICE_PRIORITY[dev_class],
+                    "mbps": mbps,
+                    "started_at": str(s.get("started_at") or ""),
+                })
 
-        # Prune ended sessions from state
         state["session_seq"] = {k: v for k, v in state["session_seq"].items() if k in active_session_ids}
-        state.pop("egress_baselines", None)
 
-        # Determine active bandwidth stage (based on Remote Negotiated Bitrate)
         if total_remote_mbps >= STAGE4_MIN_MBPS:
             stage = 4
         elif total_remote_mbps >= STAGE3_MIN_MBPS:
@@ -512,13 +484,13 @@ def run_once():
         else:
             state["below_stage_streak"] = int(state.get("below_stage_streak", 0)) + 1
 
-        # --- LEVER 1: PROACTIVE CAPS (Mobile -> Tablet -> Web -> TV) ---
+        # --- LEVER 1: PROACTIVE BITRATE CAPS ---
         desired_caps = {}
-        user_lookup = {}
+        user_tier_map = {}
         for s in eligible_sessions:
             uid = s["user_id"]
-            user_lookup[uid] = s["username"]
             dc = s["dev_class"]
+            user_tier_map[uid] = (s["username"], dc)
             cap = None
 
             if stage >= 1 and dc == "mobile":
@@ -540,14 +512,14 @@ def run_once():
                     desired_caps[uid] = cap
 
         for uid, cap in desired_caps.items():
-            set_user_bitrate_cap(uid, user_lookup.get(uid, uid), cap, state)
+            uname, dc = user_tier_map.get(uid, (state["user_name_cache"].get(uid, uid), "unknown"))
+            if set_user_bitrate_cap(uid, uname, cap, state):
+                actions_taken.append(
+                    f"Capped {uname} ({dc.upper()}) remote bitrate to {cap / 1000:.1f} Mbps ({cap} kbps)"
+                )
 
-        # Relax caps only after sustained normal bandwidth across consecutive cron runs
-        if (
-            stage == 0
-            and state["below_stage_streak"] >= DEESCALATE_RUNS_REQUIRED
-            and state["capped_users"]
-        ):
+        # Relax caps after sustained normal bandwidth
+        if stage == 0 and state["below_stage_streak"] >= DEESCALATE_RUNS_REQUIRED and state["capped_users"]:
             logging.info(
                 f"Bandwidth normal for {state['below_stage_streak']} consecutive runs. Clearing temporary user bitrate caps."
             )
@@ -556,31 +528,85 @@ def run_once():
                 set_user_bitrate_cap(uid, uname, None, state)
 
         # --- LEVER 2: REACTIVE TERMINATION (STAGE 4) ---
-        if (
-            stage == 4
-            and eligible_sessions
-            and state["runs_since_last_kill"] >= KILL_COOLDOWN_RUNS
-        ):
+        if stage == 4 and eligible_sessions and state["runs_since_last_kill"] >= KILL_COOLDOWN_RUNS:
             eligible_sessions.sort(key=lambda x: (x["priority"], x["started_at"], -x["mbps"]))
             top_priority = eligible_sessions[0]["priority"]
             candidates = [x for x in eligible_sessions if x["priority"] == top_priority]
             candidates.sort(key=lambda x: (x["started_at"], x["mbps"]), reverse=True)
             victim = candidates[0]
 
-            set_user_bitrate_cap(victim["user_id"], victim["username"], CAP_TERMINATED_USER_KBPS, state)
-            message_and_terminate(
+            if set_user_bitrate_cap(victim["user_id"], victim["username"], CAP_TERMINATED_USER_KBPS, state):
+                actions_taken.append(
+                    f"Capped {victim['username']} ({victim['dev_class'].upper()}) remote bitrate to {CAP_TERMINATED_USER_KBPS / 1000:.1f} Mbps before termination"
+                )
+
+            if message_and_terminate(
                 victim["session_id"],
                 victim["username"],
                 victim["dev_class"],
                 victim["mbps"],
                 state,
-            )
+            ):
+                had_termination = True
+                actions_taken.append(
+                    f"Terminated {victim['username']} ({victim['dev_class'].upper()} / {victim['client_label']}, {victim['mbps']:.1f} Mbps)"
+                )
 
-        # --- LOG TELEMETRY SUMMARY ---
-        log_telemetry(all_streams, total_all_mbps, total_remote_mbps, stage, state)
+        status_label = format_status_label(stage, state)
+
+        # --- WRITE PENDING DISCORD ALERT IF ANY THROTTLING ACTION OCCURRED ---
+        if actions_taken:
+            importance = "alert" if had_termination else "warning"
+            subject = (
+                "Silo Bandwidth Sentinel: Stream Terminated"
+                if had_termination
+                else "Silo Bandwidth Sentinel: Throttling Applied"
+            )
+            action_summary = "; ".join(actions_taken)
+            msg = (
+                f"{status_label} | Remote Egress: {total_remote_mbps:.1f} Mbps "
+                f"({remote_count} remote stream{'s' if remote_count != 1 else ''}) | "
+                f"Action: {action_summary}"
+            )
+            write_alert(importance, subject, msg)
+
+        # --- TELEMETRY LOGGING ---
+        total_streams = len(sessions)
+        if total_streams == 0:
+            logging.info(
+                f"TELEMETRY | Active Streams: 0 | Bandwidth: 0.0 Mbps Remote | {status_label}"
+            )
+        else:
+            pb_summary = ", ".join(f"{k}: {v}" for k, v in sorted(playback_counts.items()))
+            user_parts = []
+            for uname, umbps in sorted(user_mbps.items(), key=lambda x: x[1], reverse=True):
+                uid_match = next((k for k, v in state["user_name_cache"].items() if v == uname), None)
+                cap_tag = f" [CAP:{state['capped_users'][uid_match]}k]" if uid_match and uid_match in state["capped_users"] else ""
+                user_parts.append(f"{uname}: {umbps:.1f} Mbps{cap_tag}")
+
+            largest = max(stream_records, key=lambda x: x["mbps"])
+            loc_tag = "Local" if largest["is_local"] else ("Exempt" if largest["exempt"] else "Remote")
+
+            logging.info("=" * 72)
+            logging.info(
+                f"STREAMS   : {total_streams} total ({remote_count} Remote, {local_count} Local) | {pb_summary}"
+            )
+            logging.info(
+                f"BANDWIDTH : {total_all_mbps:.1f} Mbps Total | {total_remote_mbps:.1f} Mbps Remote | {status_label}"
+            )
+            logging.info(
+                f"BY TIER   : Mobile: {tier_mbps['mobile']:.1f} | Tablet: {tier_mbps['tablet']:.1f} | "
+                f"Web: {tier_mbps['web']:.1f} | TV: {tier_mbps['tv']:.1f} | Exempt/Local: {tier_mbps['exempt_local']:.1f} Mbps"
+            )
+            logging.info(f"BY USER   : {' | '.join(user_parts)}")
+            logging.info(
+                f"LARGEST   : {largest['mbps']:.1f} Mbps — {largest['username']} "
+                f"({largest['dev_class'].upper()} / {largest['client_label']}, {largest['pb_type']}, {loc_tag})"
+            )
+            logging.info("=" * 72)
 
     except Exception as exc:
-        logging.error(f"Unhandled error: {exc}", exc_info=True)
+        logging.error(f"Unhandled error: {exc}")
     finally:
         save_state(state)
 
@@ -592,27 +618,47 @@ EOF
 # --- RUN SINGLE PASS IN TRANSIENT PYTHON CONTAINER ---
 docker rm -f silo_bandwidth_sentinel >/dev/null 2>&1 || true
 
-(
-  exec 9>&-
-  docker run --rm --name silo_bandwidth_sentinel \
-    --network host \
-    -e SILO_URL="$SILO_URL" \
-    -e SILO_API_KEY="$SILO_API_KEY" \
-    -e VIP_GROUP_ID="$VIP_GROUP_ID" \
-    -e STATE_FILE="/app/sentinel_state.json" \
-    -e STAGE1_MIN_MBPS="$STAGE1_MIN_MBPS" \
-    -e STAGE2_MIN_MBPS="$STAGE2_MIN_MBPS" \
-    -e STAGE3_MIN_MBPS="$STAGE3_MIN_MBPS" \
-    -e STAGE4_MIN_MBPS="$STAGE4_MIN_MBPS" \
-    -e CAP_MOBILE_KBPS="$CAP_MOBILE_KBPS" \
-    -e CAP_TABLET_KBPS="$CAP_TABLET_KBPS" \
-    -e CAP_WEB_KBPS="$CAP_WEB_KBPS" \
-    -e CAP_TV_KBPS="$CAP_TV_KBPS" \
-    -e CAP_TERMINATED_USER_KBPS="$CAP_TERMINATED_USER_KBPS" \
-    -e DEESCALATE_RUNS_REQUIRED="$DEESCALATE_RUNS_REQUIRED" \
-    -e KILL_COOLDOWN_RUNS="$KILL_COOLDOWN_RUNS" \
-    -v "$PY_SCRIPT:/app/sentinel.py:ro" \
-    -v "$SCRIPT_DIR:/app" \
-    python:3.11-slim \
-    python -u /app/sentinel.py
-) 2>&1 | tee -a "$LOG_FILE"
+docker run --rm --name silo_bandwidth_sentinel \
+  --network host \
+  -e SILO_URL="$SILO_URL" \
+  -e SILO_API_KEY="$SILO_API_KEY" \
+  -e VIP_GROUP_ID="$VIP_GROUP_ID" \
+  -e STATE_FILE="/app/sentinel_state.json" \
+  -e ALERT_FILE="/app/pending_discord_alert.json" \
+  -e STAGE1_MIN_MBPS="$STAGE1_MIN_MBPS" \
+  -e STAGE2_MIN_MBPS="$STAGE2_MIN_MBPS" \
+  -e STAGE3_MIN_MBPS="$STAGE3_MIN_MBPS" \
+  -e STAGE4_MIN_MBPS="$STAGE4_MIN_MBPS" \
+  -e CAP_MOBILE_KBPS="$CAP_MOBILE_KBPS" \
+  -e CAP_TABLET_KBPS="$CAP_TABLET_KBPS" \
+  -e CAP_WEB_KBPS="$CAP_WEB_KBPS" \
+  -e CAP_TV_KBPS="$CAP_TV_KBPS" \
+  -e CAP_TERMINATED_USER_KBPS="$CAP_TERMINATED_USER_KBPS" \
+  -e DEESCALATE_RUNS_REQUIRED="$DEESCALATE_RUNS_REQUIRED" \
+  -e KILL_COOLDOWN_RUNS="$KILL_COOLDOWN_RUNS" \
+  -v "$PY_SCRIPT:/app/sentinel.py:ro" \
+  -v "$SCRIPT_DIR:/app" \
+  python:3.11-slim \
+  python -u /app/sentinel.py 2>&1 | tee -a "$LOG_FILE"
+
+# --- DISPATCH DISCORD ALERT IF THROTTLING ACTION OCCURRED ---
+if [[ "${ENABLE_DISCORD_ALERTS,,}" == "true" ]] && [[ -s "$ALERT_FILE" ]]; then
+  ALERT_IMPORTANCE=$(jq -r '.importance // "warning"' "$ALERT_FILE" 2>/dev/null || echo "warning")
+  ALERT_SUBJECT=$(jq -r '.subject // "Silo Bandwidth Sentinel: Throttling Applied"' "$ALERT_FILE" 2>/dev/null)
+  ALERT_MSG=$(jq -r '.message // ""' "$ALERT_FILE" 2>/dev/null)
+
+  if [[ -n "$ALERT_MSG" ]]; then
+    if [[ -n "$DISCORD_WEBHOOK_URL" ]]; then
+      DISCORD_PAYLOAD=$(jq -nc --arg content "**${ALERT_SUBJECT}**\n${ALERT_MSG}" '{content: $content}')
+      curl -sf -m 10 -H "Content-Type: application/json" -d "$DISCORD_PAYLOAD" "$DISCORD_WEBHOOK_URL" >/dev/null 2>&1 || true
+    elif [[ -x "/usr/local/emhttp/webGui/scripts/notify" ]]; then
+      /usr/local/emhttp/webGui/scripts/notify \
+        -e "Silo Bandwidth Sentinel" \
+        -s "$ALERT_SUBJECT" \
+        -d "$ALERT_MSG" \
+        -i "$ALERT_IMPORTANCE" 2>/dev/null || true
+    fi
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] [NOTIFY] Sent Discord alert ($ALERT_IMPORTANCE): $ALERT_MSG" | tee -a "$LOG_FILE"
+  fi
+  rm -f "$ALERT_FILE"
+fi
