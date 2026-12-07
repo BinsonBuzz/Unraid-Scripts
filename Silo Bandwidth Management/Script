@@ -1,14 +1,14 @@
 #!/bin/bash
 # ======================================================================================
 # SCRIPT: Silo Adaptive Bandwidth Sentinel (Unraid User Scripts Cron Edition)
-# VERSION: v2.0
+# VERSION: v2.1
 # DESCRIPTION: Single-pass cron script executed via python:3.11-slim (stdlib only).
-#              Queries Silo native admin API (:8090), computes real-time egress from
-#              cumulative byte counters, logs human-readable throttling status and full
-#              stream telemetry to both User Scripts and disk, applies staggered bitrate
-#              caps (Mobile -> Tablet -> Web -> TV), and terminates excess streams above
-#              the critical threshold while excluding local LAN, Owner/Admin accounts,
-#              and VIP Access Group 5.
+#              Queries Silo native admin API (:8090), calculates active bandwidth from
+#              Silo's negotiated/source stream bitrates, logs human-readable throttling
+#              status and full stream telemetry to both User Scripts and disk, applies
+#              staggered bitrate caps (Mobile -> Tablet -> Web -> TV), and terminates
+#              excess streams above the critical threshold while excluding local LAN,
+#              Owner/Admin accounts, and VIP Access Group 5.
 # ======================================================================================
 
 SCRIPT_DIR="/mnt/cache/appdata/other/scripts/silo"
@@ -24,7 +24,7 @@ SILO_URL="http://192.168.1.1:8090"          # Native Silo API URL (port 8090)
 SILO_API_KEY="YOUR_UNSCOPED_ADMIN_API_KEY"  # Keep your active unscoped Admin API key
 VIP_GROUP_ID="5"                            # Access Group ID excluded from throttling/kills
 
-# --- BANDWIDTH STAGE THRESHOLDS (Total Remote Egress in Mbps) ---
+# --- BANDWIDTH STAGE THRESHOLDS (Total Remote Bitrate in Mbps) ---
 STAGE1_MIN_MBPS="60.0"                      # Stage 1: Cap Mobile
 STAGE2_MIN_MBPS="70.0"                      # Stage 2: Cap Mobile + Tablet
 STAGE3_MIN_MBPS="80.0"                      # Stage 3: Cap Mobile + Tablet + Web + TV
@@ -67,7 +67,6 @@ import uuid
 import logging
 import urllib.request
 import urllib.error
-from datetime import datetime
 from collections import defaultdict
 
 SILO_URL = os.environ["SILO_URL"].rstrip("/")
@@ -134,7 +133,6 @@ def api_request(method: str, path: str, payload: dict | None = None, extra_heade
 def load_state() -> dict:
     default_state = {
         "session_seq": {},
-        "egress_baselines": {},
         "user_exempt_cache": {},
         "user_name_cache": {},
         "capped_users": {},
@@ -159,49 +157,17 @@ def save_state(state: dict):
     os.replace(tmp_file, STATE_FILE)
 
 
-def parse_iso_ts(ts_str: str) -> float | None:
-    if not ts_str:
-        return None
-    try:
-        return datetime.fromisoformat(ts_str).timestamp()
-    except Exception:
-        return None
-
-
-def compute_stream_mbps(session: dict, sid: str, state: dict) -> float:
-    """Computes live Mbps from Silo's cumulative egress object (bytes, measured_at, series), falling back to stream bitrate."""
-    baselines = state["egress_baselines"]
-    egress = session.get("egress")
-
-    fallback_kbps = float(
+def compute_stream_mbps(session: dict) -> float:
+    """Returns Silo's negotiated/target stream bitrate (or source bitrate fallback) in Mbps."""
+    kbps = float(
         session.get("target_bitrate_kbps")
-        or session.get("bitrate_kbps")
+        or session.get("effective_bitrate_kbps")
         or session.get("stream_bitrate_kbps")
+        or session.get("bitrate_kbps")
         or session.get("source_bitrate_kbps")
         or 0.0
     )
-
-    if isinstance(egress, dict) and "bytes" in egress and "measured_at" in egress:
-        cur_bytes = int(egress.get("bytes") or 0)
-        cur_series = str(egress.get("series") or "")
-        cur_ts = parse_iso_ts(str(egress.get("measured_at") or ""))
-
-        prev = baselines.get(sid)
-        if cur_ts is not None:
-            baselines[sid] = {
-                "bytes": cur_bytes,
-                "measured_at": cur_ts,
-                "series": cur_series,
-            }
-            if prev and prev.get("series") == cur_series:
-                prev_ts = float(prev.get("measured_at") or 0.0)
-                prev_bytes = int(prev.get("bytes") or 0)
-                dt = cur_ts - prev_ts
-                dbytes = cur_bytes - prev_bytes
-                if dt > 0.5 and dbytes >= 0:
-                    return (dbytes * 8.0) / (dt * 1_000_000.0)
-
-    return fallback_kbps / 1000.0
+    return kbps / 1000.0
 
 
 def classify_device(session: dict) -> str:
@@ -370,16 +336,13 @@ def message_and_terminate(session_id: str, username: str, dev_class: str, mbps: 
     msg_payload = {
         "command_id": str(uuid.uuid4()),
         "sequence": next_seq(session_id, state),
-        "header": "Shepflix Bandwidth Limit",
-        "text": notice,
-        "timeout_ms": 10000,
+        "title": "Shepflix Bandwidth Limit",
+        "message": notice,
     }
     api_request("POST", f"/api/v2/admin/sessions/{session_id}/message", payload=msg_payload)
     time.sleep(2)
 
     term_payload = {
-        "command_id": str(uuid.uuid4()),
-        "sequence": next_seq(session_id, state),
         "reason": notice,
     }
     status, _, body = api_request("POST", f"/api/v2/admin/sessions/{session_id}/terminate", payload=term_payload)
@@ -462,10 +425,7 @@ def run_once():
     state["runs_since_last_kill"] = int(state.get("runs_since_last_kill", KILL_COOLDOWN_RUNS)) + 1
 
     try:
-        status, _, data = api_request("GET", "/api/v2/admin/sessions?include_egress=true")
-        if status == 422:
-            status, _, data = api_request("GET", "/api/v2/admin/sessions")
-
+        status, _, data = api_request("GET", "/api/v2/admin/sessions")
         if status != 200 or data is None:
             logging.error(f"Failed querying Silo sessions at {SILO_URL} (HTTP {status}): {data}")
             save_state(state)
@@ -489,7 +449,7 @@ def run_once():
                 active_session_ids.add(sid)
 
             is_local = (s.get("stream_location") == "local")
-            stream_mbps = compute_stream_mbps(s, sid, state)
+            stream_mbps = compute_stream_mbps(s)
 
             total_all_mbps += stream_mbps
             if not is_local:
@@ -533,9 +493,9 @@ def run_once():
 
         # Prune ended sessions from state
         state["session_seq"] = {k: v for k, v in state["session_seq"].items() if k in active_session_ids}
-        state["egress_baselines"] = {k: v for k, v in state["egress_baselines"].items() if k in active_session_ids}
+        state.pop("egress_baselines", None)
 
-        # Determine active bandwidth stage (based on Remote Egress)
+        # Determine active bandwidth stage (based on Remote Negotiated Bitrate)
         if total_remote_mbps >= STAGE4_MIN_MBPS:
             stage = 4
         elif total_remote_mbps >= STAGE3_MIN_MBPS:
