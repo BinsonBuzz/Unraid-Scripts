@@ -1,0 +1,414 @@
+#!/bin/bash
+###### ======================================================================================
+###### SCRIPT: Silo Marker Detection Scheduler & Playback Guard
+###### VERSION: v1.4 (Pure Bash + jq | 1-Min Cron | Plain-English Logs)
+###### DESCRIPTION: Runs Silo intro & credit marker detection only during scheduled windows
+######              when Plex, Emby, and Silo have no active streams, and stops scanning
+######              immediately whenever playback starts or the window closes.
+###### ======================================================================================
+set -euo pipefail
+export TZ="Europe/London"
+
+###### --------------------------------------------------------------------------------------
+###### 1.0 USER CONFIGURATION
+###### --------------------------------------------------------------------------------------
+SCRIPT_VERSION="v1.4"
+DRY_RUN="N"                                           # "Y" = log decisions only | "N" = apply changes & control tasks
+
+### --- Schedule Windows (Europe/London, 24h HH:MM) ---
+WEEKDAY_START="03:00"                                 # Mon-Fri window start
+WEEKDAY_END="15:00"                                   # Mon-Fri window end
+WEEKEND_START="03:00"                                 # Sat-Sun window start
+WEEKEND_END="10:00"                                   # Sat-Sun window end
+
+### --- Cooldown & Playback Behavior ---
+RESUME_COOLDOWN_SECONDS=120                           # Wait 2 mins after last stream stops before resuming
+TASK_RETRIGGER_COOLDOWN_SECONDS=900                   # Avoid re-triggering an already-finished scan every minute (15m)
+COUNT_PAUSED_AS_ACTIVE="false"                        # "true" = paused streams still block local scanning
+
+### --- Silo Server Connection ---
+SILO_CONTAINER="silo_server"
+SILO_URL="http://192.168.1.1:8090"                    # Native Silo API (:8090 -> 8080)
+SILO_COMPAT_URL="http://192.168.1.1:8097"             # Silo Jellyfin-compat API (:8097 -> 8096)
+SILO_API_KEY="ENTER_YOUR_API"
+SILO_TASK_NAME="detect_intro_markers"                 # Exact task key for local marker detection
+
+### Verified Silo v2 Admin API Endpoints
+SILO_TASKS_LIST_PATH="/api/v2/admin/tasks"
+SILO_TASK_RUN_PATH_TMPL="/api/v2/admin/tasks/{key}/run"
+SILO_TASK_CANCEL_PATH_TMPL="/api/v2/admin/tasks/{key}/cancel"
+SILO_SESSIONS_PATH="/api/v2/admin/sessions"
+
+### --- Plex & Emby Connections ---
+PLEX_URL="http://192.168.1.1:32400"
+PLEX_PREFS_XML="/mnt/computers/appdata_media/dockers/plex/Library/Application Support/Plex Media Server/Preferences.xml"
+PLEX_TOKEN=""                                         # Leave blank to auto-read PlexOnlineToken from Preferences.xml
+
+EMBY_URL="http://192.168.1.1:8096"
+EMBY_API_KEY="ENTER_YOUR_API"
+
+### --- State, Logging & Lockfile ---
+BASE_DIR="/mnt/cache/appdata/other/scripts/silo"
+STATE_FILE="${BASE_DIR}/marker_scheduler_state.env"
+LOG_FILE="${BASE_DIR}/marker_scheduler.log"
+LOCKFILE="/var/run/silo_marker_scheduler.lock"
+VERBOSE_LOG="false"                                   # "true" = write every 1m tick to LOG_FILE; "false" = state changes/errors only
+MAX_LOG_BYTES=524288                                  # Rotate persistent log at 512 KB
+
+###### --------------------------------------------------------------------------------------
+###### 2.0 INITIALIZATION, LOCKING & MAINTENANCE GUARDS
+###### --------------------------------------------------------------------------------------
+mkdir -p "$BASE_DIR"
+
+if [[ -f "$LOG_FILE" ]] && [[ $(stat -c%s "$LOG_FILE" 2>/dev/null || echo 0) -gt "$MAX_LOG_BYTES" ]]; then
+    mv -f "$LOG_FILE" "${LOG_FILE}.old" 2>/dev/null || true
+fi
+
+DRY_PREFIX=""
+[[ "$DRY_RUN" == "Y" ]] && DRY_PREFIX="[DRY RUN] "
+
+log_event() {
+    local msg="[$(date '+%Y-%m-%d %H:%M:%S')] ${DRY_PREFIX}$1"
+    echo "$msg"
+    echo "$msg" >> "$LOG_FILE"
+}
+
+log_tick() {
+    local msg="[$(date '+%Y-%m-%d %H:%M:%S')] ${DRY_PREFIX}$1"
+    echo "$msg"
+    [[ "$VERBOSE_LOG" == "true" ]] && echo "$msg" >> "$LOG_FILE"
+}
+
+cleanup() {
+    flock -u 9 2>/dev/null || true
+    exec 9>&- 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM HUP
+
+exec 9>"$LOCKFILE"
+if ! flock -n 9; then
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [SKIP] Previous check still running."
+    exit 0
+fi
+echo $$ >&9
+
+### Guard 1: Defer during CA Appdata Backup
+if pgrep -f "appdata.backup" >/dev/null 2>&1 || [[ -f "/tmp/appdata.backup/running" ]]; then
+    log_tick "[SKIP] Deferred while CA Appdata Backup is running."
+    exit 0
+fi
+
+### Guard 2: Defer during Monthly Media Maintenance
+if [[ -f "/var/run/media_maintenance.lock" ]]; then
+    log_tick "[SKIP] Deferred while Monthly Media Maintenance is running."
+    exit 0
+fi
+
+### Guard 3: Ensure Silo container is running
+if [[ "$(docker inspect -f '{{.State.Running}}' "$SILO_CONTAINER" 2>/dev/null)" != "true" ]]; then
+    log_tick "[SKIP] Silo container is not running."
+    exit 0
+fi
+
+if [[ -z "$SILO_API_KEY" ]] || [[ "$SILO_API_KEY" == "PASTE_SILO_ADMIN_API_KEY_HERE" ]]; then
+    log_event "[ERROR] Silo API key is not configured."
+    exit 1
+fi
+
+### Auto-extract Plex token from Preferences.xml if blank
+if [[ -z "$PLEX_TOKEN" ]] && [[ -f "$PLEX_PREFS_XML" ]]; then
+    PLEX_TOKEN=$(sed -n 's/.*PlexOnlineToken="\([^"]*\)".*/\1/p' "$PLEX_PREFS_XML" | head -n1 | tr -d '[:space:]')
+fi
+
+###### --------------------------------------------------------------------------------------
+###### 3.0 HELPER FUNCTIONS
+###### --------------------------------------------------------------------------------------
+hhmm_to_mins() {
+    local hh="${1%%:*}"
+    local mm="${1##*:}"
+    echo $(( 10#$hh * 60 + 10#$mm ))
+}
+
+get_today_window_label() {
+    local dow
+    dow=$(date +%u)
+    if [[ "$dow" -le 5 ]]; then
+        echo "${WEEKDAY_START}-${WEEKDAY_END}"
+    else
+        echo "${WEEKEND_START}-${WEEKEND_END}"
+    fi
+}
+
+is_within_schedule_window() {
+    local dow now_hhmm now_mins start_mins end_mins
+    dow=$(date +%u)          # 1=Mon .. 5=Fri, 6=Sat, 7=Sun
+    now_hhmm=$(date +%H:%M)
+    now_mins=$(hhmm_to_mins "$now_hhmm")
+
+    if [[ "$dow" -le 5 ]]; then
+        start_mins=$(hhmm_to_mins "$WEEKDAY_START")
+        end_mins=$(hhmm_to_mins "$WEEKDAY_END")
+    else
+        start_mins=$(hhmm_to_mins "$WEEKEND_START")
+        end_mins=$(hhmm_to_mins "$WEEKEND_END")
+    fi
+
+    if [[ "$start_mins" -le "$end_mins" ]]; then
+        [[ "$now_mins" -ge "$start_mins" && "$now_mins" -lt "$end_mins" ]]
+    else
+        [[ "$now_mins" -ge "$start_mins" || "$now_mins" -lt "$end_mins" ]]
+    fi
+}
+
+get_plex_streams() {
+    [[ -z "$PLEX_TOKEN" ]] && { echo 0; return; }
+    local json
+    json=$(curl -sf -m 5 -H "Accept: application/json" -H "X-Plex-Token: $PLEX_TOKEN" "${PLEX_URL}/status/sessions" 2>/dev/null || echo "")
+    [[ -z "$json" ]] && { echo 0; return; }
+
+    if [[ "$COUNT_PAUSED_AS_ACTIVE" == "true" ]]; then
+        echo "$json" | jq -r '[.MediaContainer.Metadata // [] | .[]] | length' 2>/dev/null || echo 0
+    else
+        echo "$json" | jq -r '[.MediaContainer.Metadata // [] | .[] | select((.Player.state // "") != "paused")] | length' 2>/dev/null || echo 0
+    fi
+}
+
+get_emby_streams() {
+    [[ -z "$EMBY_API_KEY" ]] || [[ "$EMBY_API_KEY" == "PASTE_EMBY_API_KEY_HERE" ]] && { echo 0; return; }
+    local json
+    json=$(curl -sf -m 5 -H "X-Emby-Token: $EMBY_API_KEY" "${EMBY_URL}/emby/Sessions" 2>/dev/null || echo "")
+    [[ -z "$json" ]] && { echo 0; return; }
+
+    if [[ "$COUNT_PAUSED_AS_ACTIVE" == "true" ]]; then
+        echo "$json" | jq -r '[.[] | select(.NowPlayingItem != null)] | length' 2>/dev/null || echo 0
+    else
+        echo "$json" | jq -r '[.[] | select(.NowPlayingItem != null and (.PlayState.IsPaused // false) == false)] | length' 2>/dev/null || echo 0
+    fi
+}
+
+get_silo_streams() {
+    local compat_cnt=0 native_cnt=0 json
+
+    # 1. Native Admin Sessions endpoint (:8090/api/v2/admin/sessions)
+    if [[ -n "$SILO_SESSIONS_PATH" ]]; then
+        json=$(curl -sf -m 5 -H "Authorization: Bearer $SILO_API_KEY" "${SILO_URL}${SILO_SESSIONS_PATH}" 2>/dev/null || echo "")
+        if [[ -n "$json" ]]; then
+            if [[ "$COUNT_PAUSED_AS_ACTIVE" == "true" ]]; then
+                native_cnt=$(echo "$json" | jq -r '
+                    (if type == "array" then . else (.items // .sessions // .data // []) end)
+                    | [.[] | select(((.state // .status // "playing") | ascii_downcase) as $st | ($st != "stopped" and $st != "expired" and $st != "terminated" and $st != "aborted" and $st != "ended"))]
+                    | length' 2>/dev/null || echo 0)
+            else
+                native_cnt=$(echo "$json" | jq -r '
+                    (if type == "array" then . else (.items // .sessions // .data // []) end)
+                    | [.[] | select(
+                        (((.state // .status // "playing") | ascii_downcase) as $st | ($st != "stopped" and $st != "expired" and $st != "terminated" and $st != "aborted" and $st != "ended" and $st != "paused"))
+                        and ((.is_paused // .paused // false) == false)
+                      )]
+                    | length' 2>/dev/null || echo 0)
+            fi
+        fi
+    fi
+
+    # 2. Jellyfin-compatible Sessions endpoint (:8097/Sessions)
+    json=$(curl -sf -m 5 -H "X-Emby-Token: $SILO_API_KEY" "${SILO_COMPAT_URL}/Sessions" 2>/dev/null || echo "")
+    if [[ -n "$json" ]]; then
+        if [[ "$COUNT_PAUSED_AS_ACTIVE" == "true" ]]; then
+            compat_cnt=$(echo "$json" | jq -r '[.[] | select(.NowPlayingItem != null)] | length' 2>/dev/null || echo 0)
+        else
+            compat_cnt=$(echo "$json" | jq -r '[.[] | select(.NowPlayingItem != null and (.PlayState.IsPaused // false) == false)] | length' 2>/dev/null || echo 0)
+        fi
+    fi
+
+    if [[ "$native_cnt" -gt "$compat_cnt" ]]; then
+        echo "$native_cnt"
+    else
+        echo "$compat_cnt"
+    fi
+}
+
+### Silently update Silo local detection state using required ETag / If-Match precondition
+ensure_silo_marker_mode() {
+    local desired_mode="$1"
+    local hdr_file body etag current_mode http_code attempt
+
+    for attempt in 1 2; do
+        hdr_file=$(mktemp)
+        body=$(curl -sf -m 10 -D "$hdr_file" \
+            -H "Authorization: Bearer $SILO_API_KEY" \
+            "${SILO_URL}/api/v2/admin/settings/effective" 2>/dev/null || echo "")
+        etag=$(awk 'tolower($1)=="etag:" {print $2}' "$hdr_file" | tr -d '\r\n')
+        rm -f "$hdr_file"
+
+        if [[ -z "$body" ]] || [[ -z "$etag" ]]; then
+            log_event "[ERROR] Could not read Silo settings from server."
+            return 1
+        fi
+
+        current_mode=$(echo "$body" | jq -r '.["markers.mode"] // empty')
+        [[ "$current_mode" == "$desired_mode" ]] && return 0
+        [[ "$DRY_RUN" == "Y" ]] && return 0
+
+        http_code=$(curl -s -o /dev/null -w "%{http_code}" -m 10 -X PUT "${SILO_URL}/api/v2/admin/settings" \
+            -H "Authorization: Bearer $SILO_API_KEY" \
+            -H "If-Match: $etag" \
+            -H "Content-Type: application/json" \
+            -d "{\"values\": {\"markers.mode\": \"${desired_mode}\"}}")
+
+        if [[ "$http_code" == "200" ]] || [[ "$http_code" == "204" ]]; then
+            return 0
+        elif [[ "$http_code" == "412" ]] && [[ "$attempt" -eq 1 ]]; then
+            sleep 0.2
+            continue
+        else
+            log_event "[ERROR] Failed updating Silo marker detection state (HTTP ${http_code})."
+            return 1
+        fi
+    done
+}
+
+### Query Silo marker task status -> sets globals: MARKER_TASK_ID, MARKER_TASK_RUNNING, MARKER_TASK_STATE
+inspect_silo_marker_task() {
+    MARKER_TASK_ID="$SILO_TASK_NAME"
+    MARKER_TASK_RUNNING="false"
+    MARKER_TASK_STATE="idle"
+
+    [[ -z "$SILO_TASKS_LIST_PATH" ]] && return 0
+
+    local json task_obj
+    json=$(curl -sf -m 10 -H "Authorization: Bearer $SILO_API_KEY" "${SILO_URL}${SILO_TASKS_LIST_PATH}" 2>/dev/null || echo "")
+    [[ -z "$json" ]] && return 0
+
+    task_obj=$(echo "$json" | jq -c --arg target "$SILO_TASK_NAME" '
+        (if type == "array" then . else (.items // .tasks // .data // []) end)
+        | map(select(
+            ((.key // .id // .slug // "") | ascii_downcase) == ($target | ascii_downcase)
+            or ((.name // .title // .display_name // "") | ascii_downcase) == ($target | ascii_downcase)
+          ))
+        | .[0] // empty' 2>/dev/null || echo "")
+
+    if [[ -n "$task_obj" ]]; then
+        MARKER_TASK_ID=$(echo "$task_obj" | jq -r '.key // .id // .slug // empty')
+        MARKER_TASK_STATE=$(echo "$task_obj" | jq -r '.state // .status // "idle"')
+        MARKER_TASK_RUNNING=$(echo "$task_obj" | jq -r '
+            if (.is_running == true) or (.running == true)
+               or ((.state // .status // "idle") | ascii_downcase | test("^(running|in_progress|active|queued)$"))
+            then "true" else "false" end')
+    fi
+}
+
+### Silently cancel running Silo marker task
+cancel_silo_marker_task() {
+    [[ -z "$SILO_TASK_CANCEL_PATH_TMPL" ]] || [[ -z "$MARKER_TASK_ID" ]] && return 0
+    [[ "$DRY_RUN" == "Y" ]] && return 0
+
+    local path
+    path=$(echo "$SILO_TASK_CANCEL_PATH_TMPL" | sed -E "s/\{[^}]+\}/${MARKER_TASK_ID}/g")
+    curl -sf -m 10 -X POST -H "Authorization: Bearer $SILO_API_KEY" "${SILO_URL}${path}" >/dev/null 2>&1 || true
+}
+
+### Silently trigger Silo marker task
+trigger_silo_marker_task() {
+    [[ -z "$SILO_TASK_RUN_PATH_TMPL" ]] || [[ -z "$MARKER_TASK_ID" ]] && return 0
+    [[ "$DRY_RUN" == "Y" ]] && return 0
+
+    local path
+    path=$(echo "$SILO_TASK_RUN_PATH_TMPL" | sed -E "s/\{[^}]+\}/${MARKER_TASK_ID}/g")
+    if curl -sf -m 10 -X POST -H "Authorization: Bearer $SILO_API_KEY" "${SILO_URL}${path}" >/dev/null 2>&1; then
+        LAST_TRIGGER_EPOCH=$(date +%s)
+    fi
+}
+
+###### --------------------------------------------------------------------------------------
+###### 4.0 MAIN EXECUTION (1-MINUTE CRON EVALUATION)
+###### --------------------------------------------------------------------------------------
+LAST_STREAM_EPOCH=0
+LAST_APPLIED_STATE=""
+LAST_TRIGGER_EPOCH=0
+[[ -f "$STATE_FILE" ]] && source "$STATE_FILE"
+
+NOW_EPOCH=$(date +%s)
+WINDOW_LABEL=$(get_today_window_label)
+PLEX_COUNT=$(get_plex_streams)
+EMBY_COUNT=$(get_emby_streams)
+SILO_COUNT=$(get_silo_streams)
+TOTAL_STREAMS=$(( PLEX_COUNT + EMBY_COUNT + SILO_COUNT ))
+
+if is_within_schedule_window; then
+    IN_WINDOW="true"
+else
+    IN_WINDOW="false"
+fi
+
+inspect_silo_marker_task
+
+### --- DECISION MATRIX ---
+if [[ "$TOTAL_STREAMS" -gt 0 ]]; then
+    # 1. ACTIVE PLAYBACK: Stop local marker detection immediately
+    LAST_STREAM_EPOCH="$NOW_EPOCH"
+    ensure_silo_marker_mode "online"
+    [[ "$MARKER_TASK_RUNNING" == "true" ]] && cancel_silo_marker_task
+
+    if [[ "$LAST_APPLIED_STATE" != "PAUSED_PLAYBACK" ]]; then
+        log_event "[PAUSED] Active playback detected (Plex: ${PLEX_COUNT}, Emby: ${EMBY_COUNT}, Silo: ${SILO_COUNT}) — intro & credit marker detection stopped."
+        LAST_APPLIED_STATE="PAUSED_PLAYBACK"
+    else
+        log_tick "[HOLD] Playback still active (Plex: ${PLEX_COUNT}, Emby: ${EMBY_COUNT}, Silo: ${SILO_COUNT}) — marker detection remains stopped."
+    fi
+
+elif [[ "$IN_WINDOW" == "false" ]]; then
+    # 2. OUTSIDE WINDOW & IDLE: Keep local detection stopped
+    ensure_silo_marker_mode "online"
+    [[ "$MARKER_TASK_RUNNING" == "true" ]] && cancel_silo_marker_task
+
+    if [[ "$LAST_APPLIED_STATE" != "OUTSIDE_WINDOW" ]]; then
+        log_event "[STOPPED] Outside schedule window (${WINDOW_LABEL}) — intro & credit marker detection stopped."
+        LAST_APPLIED_STATE="OUTSIDE_WINDOW"
+    else
+        log_tick "[IDLE] Outside schedule window (${WINDOW_LABEL}) — marker detection remains stopped."
+    fi
+
+else
+    # 3. INSIDE WINDOW & IDLE: Wait out 2-minute post-playback cooldown
+    ELAPSED_SINCE_STREAM=$(( NOW_EPOCH - LAST_STREAM_EPOCH ))
+
+    if [[ "$LAST_STREAM_EPOCH" -gt 0 ]] && [[ "$ELAPSED_SINCE_STREAM" -lt "$RESUME_COOLDOWN_SECONDS" ]]; then
+        REMAINING=$(( RESUME_COOLDOWN_SECONDS - ELAPSED_SINCE_STREAM ))
+        ensure_silo_marker_mode "online"
+
+        if [[ "$LAST_APPLIED_STATE" != "COOLDOWN" ]]; then
+            log_event "[COOLDOWN] Playback stopped — waiting $(( RESUME_COOLDOWN_SECONDS / 60 )) minutes before resuming marker detection."
+            LAST_APPLIED_STATE="COOLDOWN"
+        else
+            log_tick "[COOLDOWN] ${REMAINING}s remaining before resuming marker detection."
+        fi
+    else
+        # 4. INSIDE WINDOW & COOLDOWN CLEARED: Enable local detection & start task
+        ensure_silo_marker_mode "both"
+
+        SINCE_LAST_TRIGGER=$(( NOW_EPOCH - LAST_TRIGGER_EPOCH ))
+        if [[ "$MARKER_TASK_RUNNING" != "true" ]]; then
+            if [[ "$LAST_APPLIED_STATE" != "ACTIVE_SCAN" ]] || [[ "$SINCE_LAST_TRIGGER" -ge "$TASK_RETRIGGER_COOLDOWN_SECONDS" ]]; then
+                trigger_silo_marker_task
+            fi
+        fi
+
+        if [[ "$LAST_APPLIED_STATE" != "ACTIVE_SCAN" ]]; then
+            log_event "[STARTED] Inside schedule window (${WINDOW_LABEL}) with no active streams — intro & credit marker detection started."
+            LAST_APPLIED_STATE="ACTIVE_SCAN"
+        else
+            log_tick "[ACTIVE] Inside schedule window (${WINDOW_LABEL}), no active streams (task: ${MARKER_TASK_STATE})."
+        fi
+    fi
+fi
+
+### Persist state for next 1-minute tick
+if [[ "$DRY_RUN" == "N" ]]; then
+    cat > "$STATE_FILE" <<EOF
+LAST_STREAM_EPOCH=${LAST_STREAM_EPOCH}
+LAST_APPLIED_STATE="${LAST_APPLIED_STATE}"
+LAST_TRIGGER_EPOCH=${LAST_TRIGGER_EPOCH}
+EOF
+fi
+
+exit 0
