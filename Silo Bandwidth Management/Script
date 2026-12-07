@@ -636,8 +636,3 @@ if [[ "$ENABLE_DISCORD_ALERTS" == "true" ]] && [[ -f "$NOTIFY_QUEUE" ]]; then
   echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] [NOTIFY] Sent Discord alert ($ALERT_LEVEL): $ALERT_MSG" | tee -a "$LOG_FILE"
   rm -f "$NOTIFY_QUEUE"
 fi
-```[cite: 1]
-
-### What Changed in `log_telemetry()`
-* `BY USER` now aggregates only remote sessions (`not st["is_local"]`), so your sample run will output `Da1Winty: 21.5 Mbps | PaulP: 10.5 Mbps` (or `None (no remote streams)` when only local playback is active).
-* `LARGEST` now selects the highest-bitrate remote stream (`21.5 Mbps — Da1Winty (...)`), while `STREAMS`, `BANDWIDTH`, and `BY TIER` continue to show the full server picture including `Exempt/Local: 25.3 Mbps`.
