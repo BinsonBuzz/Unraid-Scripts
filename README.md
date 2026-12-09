@@ -4,7 +4,7 @@ A collection of Bash and Python scripts built for the Unraid **User Scripts** pl
 
 ## Scripts in This Repository
 
-| Script | Folder / Name | Purpose |
+| Script | Purpose |
 | :--- | :--- | :--- |
 | **Array Stop (The Janitor)** | Safely stops media consumers, unmounts native FUSE/DFS cloud paths, flushes PostgreSQL databases, exports ZFS pools, and clears lock files before array shutdown. |
 | **Native Storage Heartbeat** | Monitors Infinidysk V2 and Decypharr mounts, restarts failed storage backends, protects client apps when mounts drop, and runs daily Docker Compose updates. |
