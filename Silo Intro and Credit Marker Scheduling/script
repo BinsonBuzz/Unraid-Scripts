@@ -1,7 +1,7 @@
 #!/bin/bash
 ###### ======================================================================================
 ###### SCRIPT: Silo Targeted Marker Detection Scheduler & Playback Guard
-###### VERSION: v3.1 (Pure Bash + jq | Stateful Three-Watermark Engine + FORCE_RESET Toggle)
+###### VERSION: v3.2 (Pure Bash + jq | Streamlined Three-Watermark Engine)
 ###### DESCRIPTION: Leaves markers.mode="both" untouched so Find markers on playback always
 ######              works. Uses three persistent watermarks so runs never re-audit the
 ######              entire library:
@@ -16,7 +16,7 @@ export TZ="Europe/London"
 ###### --------------------------------------------------------------------------------------
 ###### 1.0 USER CONFIGURATION
 ###### --------------------------------------------------------------------------------------
-SCRIPT_VERSION="v3.1"
+SCRIPT_VERSION="v3.2"
 DRY_RUN="N"                                           # "Y" = preview decisions & watermarks only | "N" = live execution
 FORCE_RESET="N"                                       # "Y" = stop worker, wipe watermarks/state & exit (set back to "N" after running!)
 
@@ -38,7 +38,6 @@ IDLE_RECHECK_MINUTES=15                               # When caught up (backlog 
 DRY_RUN_PREVIEW_LIMIT=15                              # Max candidate items to print in DRY_RUN mode
 
 ### --- Silo Server Connection ---
-SILO_CONTAINER="silo_server"
 SILO_URL="http://192.168.1.1:8090"                    # Native Silo API (:8090 -> 8080)
 SILO_COMPAT_URL="http://192.168.1.1:8097"             # Silo Jellyfin-compat API (:8097 -> 8096)
 SILO_API_KEY="YOUR_API_KEY"
@@ -77,20 +76,25 @@ if [[ -f "$LOG_FILE" ]] && [[ $(stat -c%s "$LOG_FILE" 2>/dev/null || echo 0) -gt
     touch "$LOG_FILE"
 fi
 
+IS_WORKER="false"
+[[ "${1:-}" == "--worker" ]] && IS_WORKER="true"
+
 DRY_PREFIX=""
 [[ "$DRY_RUN" == "Y" ]] && DRY_PREFIX="[DRY RUN] "
 
 log_event() {
     local msg="[$(date '+%Y-%m-%d %H:%M:%S')] ${DRY_PREFIX}$1"
     echo "$msg"
-    echo "$msg" >> "$LOG_FILE"
+    if [[ "$IS_WORKER" != "true" ]]; then
+        echo "$msg" >> "$LOG_FILE"
+    fi
     return 0
 }
 
 log_tick() {
     local msg="[$(date '+%Y-%m-%d %H:%M:%S')] ${DRY_PREFIX}$1"
     echo "$msg"
-    if [[ "$VERBOSE_LOG" == "true" ]]; then
+    if [[ "$VERBOSE_LOG" == "true" ]] && [[ "$IS_WORKER" != "true" ]]; then
         echo "$msg" >> "$LOG_FILE"
     fi
     return 0
@@ -139,15 +143,6 @@ is_newer_cursor() {
     local ts1="$1" id1="$2" ts2="$3" id2="$4"
     [[ -z "$ts2" ]] && return 0
     [[ "$ts1" > "$ts2" ]] && return 0
-    [[ "$ts1" == "$ts2" && "$id1" != "$id2" ]] && return 0
-    return 1
-}
-
-# Returns 0 if (ts1, id1) is strictly older than (ts2, id2)
-is_older_cursor() {
-    local ts1="$1" id1="$2" ts2="$3" id2="$4"
-    [[ -z "$ts2" ]] && return 0
-    [[ "$ts1" < "$ts2" ]] && return 0
     [[ "$ts1" == "$ts2" && "$id1" != "$id2" ]] && return 0
     return 1
 }
@@ -383,17 +378,21 @@ get_pid_uptime() {
 ###### 6.0 STATEFUL WATERMARK WORKER
 ###### --------------------------------------------------------------------------------------
 resolve_profile_id() {
+    local resp
+    resp=$(curl -sf -m 8 -H "Authorization: Bearer $SILO_API_KEY" "${SILO_URL}/api/v2/admin/playback-history?limit=5" 2>/dev/null || echo "")
+    if [[ -z "$resp" ]]; then
+        resp=$(curl -sf -m 8 -H "Authorization: Bearer $SILO_API_KEY" "${SILO_URL}/api/v2/profiles" 2>/dev/null || echo "")
+    fi
+    [[ -z "$resp" ]] && return 1
+
     if [[ -n "$SILO_PROFILE_ID" ]]; then
         echo "$SILO_PROFILE_ID"
         return 0
     fi
+
     local pid
-    pid=$(curl -sf -m 8 -H "Authorization: Bearer $SILO_API_KEY" "${SILO_URL}/api/v2/admin/playback-history?limit=10" 2>/dev/null \
-        | jq -r '[.items[]?.profile_id // empty][0] // empty' 2>/dev/null || echo "")
-    if [[ -z "$pid" ]]; then
-        pid=$(curl -sf -m 8 -H "Authorization: Bearer $SILO_API_KEY" "${SILO_URL}/api/v2/profiles" 2>/dev/null \
-            | jq -r '(if type == "array" then . else (.items // .profiles // []) end)[0].id // empty' 2>/dev/null || echo "")
-    fi
+    pid=$(echo "$resp" | jq -r '([.items[]?.profile_id // empty][0] // (if type == "array" then . else (.items // .profiles // []) end)[0].id // empty)' 2>/dev/null || echo "")
+    [[ -z "$pid" ]] && return 1
     echo "$pid"
     return 0
 }
@@ -538,10 +537,9 @@ run_targeted_worker() {
     trap 'rm -f "$WORKER_PID_FILE"; flock -u 8 2>/dev/null || true' EXIT INT TERM HUP
 
     local profile_id
-    profile_id=$(resolve_profile_id)
-    if [[ -z "$profile_id" ]]; then
-        log_event "[ERROR] Could not resolve Silo profile ID for catalog queries."
-        exit 1
+    if ! profile_id=$(resolve_profile_id) || [[ -z "$profile_id" ]]; then
+        log_tick "[SKIP] Silo API is unreachable or starting up — skipping pass."
+        exit 0
     fi
 
     load_watermarks
@@ -561,7 +559,7 @@ run_targeted_worker() {
     # STEP 1: CHECK NEW ARRIVALS (Top of -added_at down to NEWEST_ADDED_AT)
     # ------------------------------------------------------------------
     local cat_cursor="" cat_offset=0 prev_first_id=""
-    local run_top_added_at="" run_top_item_id="" reached_newest_wm="false"
+    local run_top_added_at="" run_top_item_id=""
 
     while ! dry_run_limit_reached; do
         local cat_url="${SILO_URL}/api/v2/catalog?type=video&sort=-added_at&limit=${CATALOG_PAGE_SIZE}"
@@ -579,7 +577,7 @@ run_targeted_worker() {
             .items[]? |
             (.content_id // .play_content_id // .id // empty) as $cid |
             select($cid != "") |
-            "\($cid)\t\(.type // "")\t\(.title // $cid)\t\(.added_at // .created_at // "")"' 2>/dev/null || echo "")
+            "\($cid)\t\(.type // "-")\t\(.title // $cid)\t\(.added_at // .created_at // "-")"' 2>/dev/null || echo "")
         [[ -z "$cat_rows" ]] && break
 
         first_id=$(echo "$cat_rows" | head -n1 | cut -f1)
@@ -589,6 +587,8 @@ run_targeted_worker() {
         row_count=0
         while IFS=$'\t' read -r item_cid item_type item_title item_added; do
             [[ -z "$item_cid" ]] && continue
+            [[ "$item_type" == "-" ]] && item_type=""
+            [[ "$item_added" == "-" ]] && item_added=""
             row_count=$(( row_count + 1 ))
 
             if [[ -z "$run_top_added_at" && -n "$item_added" ]]; then
@@ -598,13 +598,11 @@ run_targeted_worker() {
 
             # On a brand-new run with no NEWEST_ADDED_AT yet, anchor top watermark and let Step 2 + Step 3 walk from top down
             if [[ -z "$NEWEST_ADDED_AT" ]]; then
-                reached_newest_wm="true"
                 break 2
             fi
 
             # Stop Step 1 once we reach or pass the previous newest watermark
             if [[ -n "$item_added" ]] && ! is_newer_cursor "$item_added" "$item_cid" "$NEWEST_ADDED_AT" "$NEWEST_ITEM_ID"; then
-                reached_newest_wm="true"
                 break 2
             fi
 
@@ -664,13 +662,20 @@ run_targeted_worker() {
 
             hist_rows=$(echo "$hist_json" | jq -r '
                 .items[]? |
-                ((.id // .history_id // .media_item_id // "") | tostring) as $hid |
-                (.watched_at // .played_at // .updated_at // .created_at // "") as $wts |
-                "\($hid)\t\($wts)\t\(.media_type // "")\t\(.media_item_id // "")\t\(.series_title // "")"' 2>/dev/null || echo "")
+                ((.session_id // .id // .history_id // .media_item_id // "-") | tostring) as $hid |
+                ((.started_at // .ended_at // .watched_at // .played_at // "-") | tostring) as $wts |
+                ((.media_type // "-") | tostring) as $mtype |
+                ((.media_item_id // "-") | tostring) as $mid |
+                ((.series_title // "-") | tostring) as $stitle |
+                "\($hid)\t\($wts)\t\($mtype)\t\($mid)\t\($stitle)"' 2>/dev/null || echo "")
             [[ -z "$hist_rows" ]] && break
 
             while IFS=$'\t' read -r hist_id hist_ts hist_type watched_ep_id hist_stitle; do
-                [[ -z "$hist_id" ]] && continue
+                [[ -z "$hist_id" || "$hist_id" == "-" ]] && continue
+                [[ "$hist_ts" == "-" ]] && hist_ts=""
+                [[ "$hist_type" == "-" ]] && hist_type=""
+                [[ "$watched_ep_id" == "-" ]] && watched_ep_id=""
+                [[ "$hist_stitle" == "-" ]] && hist_stitle=""
 
                 if [[ -z "$run_top_watched_at" && -n "$hist_ts" ]]; then
                     run_top_watched_at="$hist_ts"
@@ -740,7 +745,7 @@ run_targeted_worker() {
                 .items[]? |
                 (.content_id // .play_content_id // .id // empty) as $cid |
                 select($cid != "") |
-                "\($cid)\t\(.type // "")\t\(.title // $cid)\t\(.added_at // .created_at // "")"' 2>/dev/null || echo "")
+                "\($cid)\t\(.type // "-")\t\(.title // $cid)\t\(.added_at // .created_at // "-")"' 2>/dev/null || echo "")
             if [[ -z "$bg_rows" ]]; then
                 reached_end="true"
                 break
@@ -753,6 +758,8 @@ run_targeted_worker() {
             row_count=0
             while IFS=$'\t' read -r item_cid item_type item_title item_added; do
                 [[ -z "$item_cid" ]] && continue
+                [[ "$item_type" == "-" ]] && item_type=""
+                [[ "$item_added" == "-" ]] && item_added=""
                 row_count=$(( row_count + 1 ))
 
                 # Fast-forward past items newer than our saved backlog watermark
@@ -823,7 +830,7 @@ run_targeted_worker() {
     return 0
 }
 
-if [[ "${1:-}" == "--worker" ]]; then
+if [[ "$IS_WORKER" == "true" ]]; then
     run_targeted_worker
     exit 0
 fi
@@ -833,6 +840,7 @@ fi
 ###### --------------------------------------------------------------------------------------
 if [[ "$FORCE_RESET" == "Y" ]] || [[ "${1:-}" == "--reset" ]] || [[ "${1:-}" == "-f" ]] || [[ "${1:-}" == "--force" ]]; then
     stop_script_worker_and_tracked_jobs
+    pkill -f "7 - 1 Tools Silo Scheduling.*--worker" 2>/dev/null || true
     rm -f "$WATERMARK_FILE" "$STATE_FILE" "$WORKER_PID_FILE" "$WORKER_LOCKFILE" "$LOCKFILE"
     log_event "[RESET] Cleared watermarks, scheduler state, and locks — set FORCE_RESET=\"N\" before next scheduled run."
     exit 0
@@ -853,24 +861,6 @@ if ! flock -n 9; then
     exit 0
 fi
 echo $$ >&9
-
-### Guard 1: Defer during CA Appdata Backup
-if pgrep -f "appdata.backup" >/dev/null 2>&1 || [[ -f "/tmp/appdata.backup/running" ]]; then
-    log_tick "[SKIP] Deferred while CA Appdata Backup is running."
-    exit 0
-fi
-
-### Guard 2: Defer during Monthly Media Maintenance
-if [[ -f "/var/run/media_maintenance.lock" ]]; then
-    log_tick "[SKIP] Deferred while Monthly Media Maintenance is running."
-    exit 0
-fi
-
-### Guard 3: Ensure Silo container is running
-if [[ "$(docker inspect -f '{{.State.Running}}' "$SILO_CONTAINER" 2>/dev/null)" != "true" ]]; then
-    log_tick "[SKIP] Silo container is not running."
-    exit 0
-fi
 
 if [[ -z "$SILO_API_KEY" ]] || [[ "$SILO_API_KEY" == "PASTE_SILO_ADMIN_API_KEY_HERE" ]]; then
     log_event "[ERROR] Silo API key is not configured."
