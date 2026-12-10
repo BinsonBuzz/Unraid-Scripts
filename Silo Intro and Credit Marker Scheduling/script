@@ -1,50 +1,58 @@
 #!/bin/bash
-###### ======================================================================================
-###### SCRIPT: Silo Targeted Marker Detection Scheduler & Playback Guard
-###### VERSION: v3.8 (Catalog/History API Schema | Cursor Pagination | Clean Worker Tail)
-###### DESCRIPTION: Queries live PostgreSQL marker coverage on every run, guards playback across
-######              Plex, Emby, and Silo, kills active chromaprint marker ffmpeg reads immediately
-######              when playback starts, and paces targeted per-item detection with no queue buildup.
-###### ======================================================================================
+# ======================================================================================
+# SCRIPT: Silo Targeted Marker Detection Scheduler & Playback Guard
+# VERSION: v3.16 (Chapter-First Scout + Named Chapter Logs + Postgres Fast-Path)
+# DESCRIPTION: Queries live PostgreSQL marker coverage on every run, guards playback across
+#              Plex, Emby, and Silo, cancels any global bulk marker task, inspects MKV/MP4
+#              chapters first (named chapters + subtitle/blackdetect tail chapter check),
+#              and falls back to Silo's targeted per-item redetect-markers API.
+# ======================================================================================
+
 set -euo pipefail
 export TZ="Europe/London"
 
-###### --------------------------------------------------------------------------------------
-###### 1.0 USER CONFIGURATION
-###### --------------------------------------------------------------------------------------
-SCRIPT_VERSION="v3.8"
+# --------------------------------------------------------------------------------------
+# 1.0 USER CONFIGURATION
+# --------------------------------------------------------------------------------------
+SCRIPT_VERSION="v3.16"
 DRY_RUN="N"                                           # "Y" = log decisions only | "N" = live execution
-FORCE_RESET="N"                                       # "Y" = reset watermarks, cache & worker once
+FORCE_RESET="N"                                       # "Y" = resets script then starts a normal run. DISABLE CRON BEFORE ENABLING!
 
-### --- Schedule Windows (Europe/London, 24h HH:MM) ---
+# --- Schedule Windows (Europe/London, 24h HH:MM) ---
 WEEKDAY_START="02:00"                                 # Mon-Fri window start
 WEEKDAY_END="17:00"                                   # Mon-Fri window end
 WEEKEND_START="03:00"                                 # Sat-Sun window start
 WEEKEND_END="11:00"                                   # Sat-Sun window end
 
-### --- Concurrency, Cooldown & Playback Behavior ---
-MAX_CONCURRENT_JOBS=2                                 # Strict cap on active chromaprint ffmpeg workers
+# --- Concurrency, Cooldown & Playback Behavior ---
+MAX_CONCURRENT_JOBS=2                                 # Max concurrent active chromaprint ffmpeg workers
 RESUME_COOLDOWN_SECONDS=120                           # Wait 2 mins after last stream stops before resuming
 COUNT_PAUSED_AS_ACTIVE="false"                        # "true" = paused streams block scanning
 WORKER_POLL_SECONDS=15                                # How often background worker re-checks streams/window
 
-### --- Silo Server & Database Connection ---
+# --- Chapter-First Inspection Tuning ---
+ENABLE_CHAPTER_FIRST="true"                           # "true" = check chapters before full redetect | "false" = API only
+CHAPTER_TAIL_WINDOW_SECONDS=1200                      # Inspect chapters starting within final 20 mins of movie/episode
+CHAPTER_INTRO_MAX_START_SECONDS=600                   # Intro chapters must start within first 10 mins
+CHAPTER_MIN_CREDITS_SECONDS=20                        # Minimum duration (s) for a valid credits chapter
+CHAPTER_BLACKDETECT_SAMPLE_SECONDS=3                  # Seconds to sample at generic chapter start for blackdetect
+
+# --- Silo Server & Database Connection ---
 SILO_CONTAINER="silo_server"
 SILO_DB_NAME="silo"
-SILO_DB_USER="silo"
+SILO_DB_USER="silo"                                   # Uses local Docker socket peer auth (no DB password required)
 SILO_URL="http://192.168.1.1:8090"                    # Native Silo API (:8090)
 SILO_COMPAT_URL="http://192.168.1.1:8097"             # Silo Jellyfin-compat API (:8097)
 SILO_API_KEY="YOUR_API_KEY"
 
-### --- Plex & Emby Connections ---
+# --- Plex & Emby Connections ---
 PLEX_URL="http://192.168.1.1:32400"
 PLEX_PREFS_XML="/mnt/computers/appdata_media/dockers/plex/Library/Application Support/Plex Media Server/Preferences.xml"
 PLEX_TOKEN=""                                         # Auto-extracted from Preferences.xml if blank
-
 EMBY_URL="http://192.168.1.1:8096"
 EMBY_API_KEY="YOUR_API_KEY"
 
-### --- State, Watermarks & Logging ---
+# --- State, Watermarks & Logging ---
 BASE_DIR="/mnt/cache/appdata/other/scripts/silo"
 STATE_FILE="${BASE_DIR}/marker_scheduler_state.env"
 WATERMARK_FILE="${BASE_DIR}/marker_watermarks.env"
@@ -52,34 +60,36 @@ ATTEMPTED_FILE="${BASE_DIR}/attempted_marker_items.txt"
 LOG_FILE="${BASE_DIR}/marker_scheduler.log"
 WORKER_PID_FILE="/var/run/silo_marker_worker.pid"
 WORKER_LOCK_FILE="/var/run/silo_marker_worker.lock"
-TRACKED_JOBS_FILE="${BASE_DIR}/tracked_marker_jobs.txt"
 MAX_LOG_BYTES=1048576                                 # Rotate worker log at 1 MB
 
-###### --------------------------------------------------------------------------------------
-###### 2.0 INITIALIZATION & SHARED HELPERS
-###### --------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------
+# 2.0 INITIALIZATION & SHARED HELPERS
+# --------------------------------------------------------------------------------------
 mkdir -p "$BASE_DIR"
-touch "$TRACKED_JOBS_FILE" "$ATTEMPTED_FILE"
+touch "$ATTEMPTED_FILE"
 
 if [[ -f "$LOG_FILE" ]] && [[ $(stat -c%s "$LOG_FILE" 2>/dev/null || echo 0) -gt "$MAX_LOG_BYTES" ]]; then
     mv -f "$LOG_FILE" "${LOG_FILE}.old" 2>/dev/null || true
 fi
 
 DRY_PREFIX=""
-[[ "$DRY_RUN" == "Y" ]] && DRY_PREFIX="[DRY RUN] "
+if [[ "$DRY_RUN" == "Y" ]]; then
+    DRY_PREFIX="[DRY RUN] "
+fi
 
-log_console() {
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] ${DRY_PREFIX}$1"
-}
+log_console() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] ${DRY_PREFIX}$1"; }
+log_worker()  { echo "[$(date '+%Y-%m-%d %H:%M:%S')] ${DRY_PREFIX}$1" >> "$LOG_FILE"; }
 
-log_worker() {
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] ${DRY_PREFIX}$1" >> "$LOG_FILE"
-}
-
-### Auto-extract Plex token from Preferences.xml if blank
+# Auto-extract Plex token from Preferences.xml if blank
 if [[ -z "$PLEX_TOKEN" ]] && [[ -f "$PLEX_PREFS_XML" ]]; then
     PLEX_TOKEN=$(sed -n 's/.*PlexOnlineToken="\([^"]*\)".*/\1/p' "$PLEX_PREFS_XML" | head -n1 | tr -d '[:space:]')
 fi
+
+silo_psql() {
+    local sql="$1"
+    docker exec -u "$SILO_DB_USER" "$SILO_CONTAINER" \
+        psql -U "$SILO_DB_USER" -d "$SILO_DB_NAME" -Atc "$sql" 2>/dev/null
+}
 
 hhmm_to_mins() {
     local hh="${1%%:*}"
@@ -118,60 +128,54 @@ is_within_schedule_window() {
     fi
 }
 
+check_silo_container_running() {
+    [[ "$(docker inspect -f '{{.State.Running}}' "$SILO_CONTAINER" 2>/dev/null || echo false)" == "true" ]]
+}
+
 check_silo_api_reachable() {
     curl -sf -m 5 -H "Authorization: Bearer $SILO_API_KEY" "${SILO_URL}/api/v2/admin/tasks" >/dev/null 2>&1
 }
 
-get_covered_files_count() {
-    timeout 3s docker exec -u "$SILO_DB_USER" "$SILO_CONTAINER" psql -U "$SILO_DB_USER" -d "$SILO_DB_NAME" -Atc "
-        SELECT COUNT(*) FROM media_files
-        WHERE intro_start IS NOT NULL
-           OR credits_start IS NOT NULL
-           OR jsonb_array_length(COALESCE(marker_segments, '[]'::jsonb)) > 0;
-    " 2>/dev/null | tr -dc '0-9' || echo ""
-}
+get_plex_streams() {
+    if [[ -z "$PLEX_TOKEN" ]]; then
+        echo 0
+        return
+    fi
+    local json cnt
+    json=$(curl -sf -m 5 -H "Accept: application/json" -H "X-Plex-Token: $PLEX_TOKEN" "${PLEX_URL}/status/sessions" 2>/dev/null || echo "")
+    if [[ -z "$json" ]]; then
+        echo 0
+        return
+    fi
 
-### Count only active chromaprint marker-detection ffmpeg processes inside Silo
-get_silo_marker_ffmpeg_count() {
-    local cnt
-    cnt=$(timeout 3s docker exec "$SILO_CONTAINER" sh -c '
-        ps -eo comm,args | awk "\$1 ~ /ffmpeg/ && \$0 ~ /-f chromaprint/ {c++} END {print c+0}"
-    ' 2>/dev/null | tr -dc '0-9' || true)
+    if [[ "$COUNT_PAUSED_AS_ACTIVE" == "true" ]]; then
+        cnt=$(echo "$json" | jq -r '[.MediaContainer.Metadata // [] | .[]] | length' 2>/dev/null || echo 0)
+    else
+        cnt=$(echo "$json" | jq -r '[.MediaContainer.Metadata // [] | .[] | select((.Player.state // "") != "paused")] | length' 2>/dev/null || echo 0)
+    fi
+    cnt=$(echo "$cnt" | tr -cd '0-9')
     echo "${cnt:-0}"
 }
 
-### Immediately kill active chromaprint marker ffmpeg processes (leaves playback streams untouched)
-kill_silo_marker_ffmpeg() {
-    [[ "$DRY_RUN" == "Y" ]] && return 0
-    timeout 3s docker exec "$SILO_CONTAINER" sh -c '
-        ps -eo pid,comm,args | awk "\$2 ~ /ffmpeg/ && \$0 ~ /-f chromaprint/ {print \$1}" | xargs -r kill -9
-    ' >/dev/null 2>&1 || true
-}
-
-get_plex_streams() {
-    [[ -z "$PLEX_TOKEN" ]] && { echo 0; return; }
-    local json
-    json=$(curl -sf -m 5 -H "Accept: application/json" -H "X-Plex-Token: $PLEX_TOKEN" "${PLEX_URL}/status/sessions" 2>/dev/null || echo "")
-    [[ -z "$json" ]] && { echo 0; return; }
-
-    if [[ "$COUNT_PAUSED_AS_ACTIVE" == "true" ]]; then
-        echo "$json" | jq -r '[.MediaContainer.Metadata // [] | .[]] | length' 2>/dev/null || echo 0
-    else
-        echo "$json" | jq -r '[.MediaContainer.Metadata // [] | .[] | select((.Player.state // "") != "paused")] | length' 2>/dev/null || echo 0
-    fi
-}
-
 get_emby_streams() {
-    [[ -z "$EMBY_API_KEY" ]] && { echo 0; return; }
-    local json
+    if [[ -z "$EMBY_API_KEY" ]]; then
+        echo 0
+        return
+    fi
+    local json cnt
     json=$(curl -sf -m 5 -H "X-Emby-Token: $EMBY_API_KEY" "${EMBY_URL}/emby/Sessions" 2>/dev/null || echo "")
-    [[ -z "$json" ]] && { echo 0; return; }
+    if [[ -z "$json" ]]; then
+        echo 0
+        return
+    fi
 
     if [[ "$COUNT_PAUSED_AS_ACTIVE" == "true" ]]; then
-        echo "$json" | jq -r '[.[] | select(.NowPlayingItem != null)] | length' 2>/dev/null || echo 0
+        cnt=$(echo "$json" | jq -r '[.[] | select(.NowPlayingItem != null)] | length' 2>/dev/null || echo 0)
     else
-        echo "$json" | jq -r '[.[] | select(.NowPlayingItem != null and (.PlayState.IsPaused // false) == false)] | length' 2>/dev/null || echo 0
+        cnt=$(echo "$json" | jq -r '[.[] | select(.NowPlayingItem != null and (.PlayState.IsPaused // false) == false)] | length' 2>/dev/null || echo 0)
     fi
+    cnt=$(echo "$cnt" | tr -cd '0-9')
+    echo "${cnt:-0}"
 }
 
 get_silo_streams() {
@@ -204,6 +208,9 @@ get_silo_streams() {
         fi
     fi
 
+    native_cnt=$(echo "$native_cnt" | tr -cd '0-9'); native_cnt="${native_cnt:-0}"
+    compat_cnt=$(echo "$compat_cnt" | tr -cd '0-9'); compat_cnt="${compat_cnt:-0}"
+
     if [[ "$native_cnt" -gt "$compat_cnt" ]]; then
         echo "$native_cnt"
     else
@@ -219,94 +226,43 @@ get_total_active_streams() {
     echo $(( p + e + s ))
 }
 
-### Ensure markers.mode="both" stays active permanently for on-playback + targeted scans
-ensure_markers_mode_both() {
-    [[ "$DRY_RUN" == "Y" ]] && return 0
-    local hdr_file body etag current_mode http_code attempt
-
-    for attempt in 1 2; do
-        hdr_file=$(mktemp)
-        body=$(curl -sf -m 8 -D "$hdr_file" \
-            -H "Authorization: Bearer $SILO_API_KEY" \
-            "${SILO_URL}/api/v2/admin/settings/effective" 2>/dev/null || echo "")
-        etag=$(awk 'tolower($1)=="etag:" {print $2}' "$hdr_file" | tr -d '\r\n')
-        rm -f "$hdr_file"
-
-        [[ -z "$body" || -z "$etag" ]] && return 1
-        current_mode=$(echo "$body" | jq -r '.["markers.mode"] // empty')
-        [[ "$current_mode" == "both" ]] && return 0
-
-        http_code=$(curl -s -o /dev/null -w "%{http_code}" -m 8 -X PUT "${SILO_URL}/api/v2/admin/settings" \
-            -H "Authorization: Bearer $SILO_API_KEY" \
-            -H "If-Match: $etag" \
-            -H "Content-Type: application/json" \
-            -d '{"values": {"markers.mode": "both"}}')
-
-        [[ "$http_code" == "200" || "$http_code" == "204" ]] && return 0
-        [[ "$http_code" == "412" && "$attempt" -eq 1 ]] && { sleep 0.2; continue; }
-        return 1
-    done
+get_silo_chromaprint_count() {
+    local cnt
+    cnt=$(docker exec "$SILO_CONTAINER" ps -ef 2>/dev/null \
+        | awk '/ffmpeg/ && /-f chromaprint/ && !/awk/ { c++ } END { print c+0 }' || echo 0)
+    cnt=$(echo "$cnt" | tr -cd '0-9')
+    echo "${cnt:-0}"
 }
 
-### Cancel global bulk detect_intro_markers task if ever triggered
+kill_silo_chromaprint_ffmpeg() {
+    if [[ "$DRY_RUN" == "Y" ]]; then
+        return 0
+    fi
+    docker exec "$SILO_CONTAINER" pkill -9 -f 'ffmpeg.*-f chromaprint' >/dev/null 2>&1 || true
+}
+
 cancel_global_marker_task_if_running() {
-    [[ "$DRY_RUN" == "Y" ]] && return 0
-    local tasks_json state
-    tasks_json=$(curl -sf -m 8 -H "Authorization: Bearer $SILO_API_KEY" "${SILO_URL}/api/v2/admin/tasks" 2>/dev/null || echo "")
-    [[ -z "$tasks_json" ]] && return 0
+    if [[ "$DRY_RUN" == "Y" ]]; then
+        return 0
+    fi
+    local tasks_json running_marker_ids
+    tasks_json=$(curl -sf -m 5 -H "Authorization: Bearer $SILO_API_KEY" "${SILO_URL}/api/v2/admin/tasks" 2>/dev/null || echo "")
+    if [[ -z "$tasks_json" ]]; then
+        return 0
+    fi
 
-    state=$(echo "$tasks_json" | jq -r '
+    running_marker_ids=$(echo "$tasks_json" | jq -r '
         (if type == "array" then . else (.items // .tasks // .data // []) end)
-        | map(select((.key // .id // "") == "detect_intro_markers"))
-        | .[0].state // "idle"' 2>/dev/null || echo "idle")
+        | .[]
+        | select(((.name // .id // .type // "") | test("marker|intro|credit"; "i")) and ((.status // .state // "") | test("running|active|queued"; "i")))
+        | (.id // .task_id // empty)' 2>/dev/null || echo "")
 
-    if [[ "${state,,}" =~ ^(running|in_progress|active|queued)$ ]]; then
-        curl -sf -m 8 -X POST -H "Authorization: Bearer $SILO_API_KEY" \
-            "${SILO_URL}/api/v2/admin/tasks/detect_intro_markers/cancel" >/dev/null 2>&1 || true
-        log_worker "[GUARD] Cancelled global bulk task detect_intro_markers (state was '${state}')."
-    fi
-}
-
-### Return "silo_active tracked_active" counts for marker jobs
-get_marker_job_counts() {
-    local jobs_json silo_active=0 tracked_active=0
-    jobs_json=$(curl -sf -m 8 -H "Authorization: Bearer $SILO_API_KEY" "${SILO_URL}/api/v2/admin/jobs" 2>/dev/null || echo "")
-    if [[ -n "$jobs_json" ]]; then
-        silo_active=$(echo "$jobs_json" | jq -r '
-            (if type == "array" then . else (.items // .jobs // .data // []) end)
-            | [.[] | select(
-                ((.type // .kind // .name // "") | ascii_downcase | test("marker"))
-                and (((.state // .status // "") | ascii_downcase) | test("^(running|in_progress|active|queued)$"))
-              )]
-            | length' 2>/dev/null || echo 0)
-
-        if [[ -s "$TRACKED_JOBS_FILE" ]]; then
-            local running_ids
-            running_ids=$(echo "$jobs_json" | jq -r '
-                (if type == "array" then . else (.items // .jobs // .data // []) end)
-                | .[]
-                | select(((.state // .status // "") | ascii_downcase) | test("^(running|in_progress|active|queued)$"))
-                | (.id // .job_id // empty)' 2>/dev/null || echo "")
-            if [[ -n "$running_ids" ]]; then
-                tracked_active=$(grep -Fxf <(echo "$running_ids") "$TRACKED_JOBS_FILE" 2>/dev/null | wc -l | tr -d ' ')
-            fi
-        fi
-    fi
-    echo "${silo_active} ${tracked_active}"
-}
-
-### Cancel tracked jobs AND kill active chromaprint marker ffmpeg processes immediately
-cancel_tracked_marker_jobs() {
-    [[ "$DRY_RUN" == "Y" ]] && return 0
-    if [[ -s "$TRACKED_JOBS_FILE" ]]; then
-        while IFS= read -r jid; do
-            [[ -z "$jid" ]] && continue
-            curl -sf -m 5 -X POST -H "Authorization: Bearer $SILO_API_KEY" \
-                "${SILO_URL}/api/v2/admin/jobs/${jid}/cancel" >/dev/null 2>&1 || true
-        done < "$TRACKED_JOBS_FILE"
-        : > "$TRACKED_JOBS_FILE"
-    fi
-    kill_silo_marker_ffmpeg
+    while IFS= read -r tid; do
+        [[ -z "$tid" ]] && continue
+        curl -sf -m 5 -X POST -H "Authorization: Bearer $SILO_API_KEY" \
+            "${SILO_URL}/api/v2/admin/tasks/${tid}/cancel" >/dev/null 2>&1 || true
+        log_worker "[GUARD] Cancelled global bulk marker task (${tid})."
+    done <<< "$running_marker_ids"
 }
 
 stop_background_worker() {
@@ -321,7 +277,6 @@ stop_background_worker() {
         rm -f "$WORKER_PID_FILE"
     fi
     pkill -f "${BASH_SOURCE[0]} --worker" 2>/dev/null || true
-    cancel_tracked_marker_jobs
 }
 
 is_worker_running() {
@@ -347,44 +302,274 @@ get_worker_uptime() {
     fi
 }
 
-###### --------------------------------------------------------------------------------------
-###### 3.0 TARGETED ITEM & WATERMARK ENGINE (BACKGROUND WORKER)
-###### --------------------------------------------------------------------------------------
-declare -A ATTEMPTED_ITEMS=()
-ATTEMPTED_CACHE_COUNT=0
-WORKER_START_COVERED=0
-WORKER_QUEUED_COUNT=0
-WORKER_SKIPPED_COUNT=0
+# --------------------------------------------------------------------------------------
+# 3.0 CHAPTER-FIRST SCOUT (NAMED CHAPTERS + SUBTITLE/BLACKDETECT TAIL CHAPTER CHECK)
+# --------------------------------------------------------------------------------------
+write_chapter_markers_to_db() {
+    local file_id="$1"
+    local intro_s="$2"
+    local intro_e="$3"
+    local credits_s="$4"
+    local credits_e="$5"
+    local segments_json="$6"
+
+    if [[ "$DRY_RUN" == "Y" ]]; then
+        return 0
+    fi
+
+    local sql_intro_s="NULL" sql_intro_e="NULL" sql_cred_s="NULL" sql_cred_e="NULL"
+    [[ -n "$intro_s" && "$intro_s" != "null" ]] && sql_intro_s="$intro_s"
+    [[ -n "$intro_e" && "$intro_e" != "null" ]] && sql_intro_e="$intro_e"
+    [[ -n "$credits_s" && "$credits_s" != "null" ]] && sql_cred_s="$credits_s"
+    [[ -n "$credits_e" && "$credits_e" != "null" ]] && sql_cred_e="$credits_e"
+
+    local escaped_seg="${segments_json//\'/\'\'}"
+    silo_psql "
+        UPDATE media_files
+        SET intro_start = COALESCE(${sql_intro_s}, intro_start),
+            intro_end = COALESCE(${sql_intro_e}, intro_end),
+            credits_start = COALESCE(${sql_cred_s}, credits_start),
+            credits_end = COALESCE(${sql_cred_e}, credits_end),
+            marker_segments = '${escaped_seg}'::jsonb
+        WHERE id = ${file_id};
+    " >/dev/null
+}
+
+chapter_has_spoken_subtitles() {
+    local file_path="$1"
+    local start_sec="$2"
+    local end_sec="$3"
+
+    local sub_text
+    sub_text=$(timeout 12s docker exec "$SILO_CONTAINER" ffprobe -v quiet \
+        -select_streams s:0 \
+        -read_intervals "${start_sec}%${end_sec}" \
+        -show_entries packet=pts_time,duration_time:packet_tags=text \
+        -of csv=p=0 "$file_path" 2>/dev/null || echo "")
+
+    if [[ -z "$sub_text" ]]; then
+        local base_no_ext="${file_path%.*}"
+        local srt_lines
+        srt_lines=$(docker exec "$SILO_CONTAINER" sh -c '
+            for f in "$1".srt "$1".en.srt "$1".eng.srt; do
+                if [ -f "$f" ]; then
+                    awk -v s="$2" -v e="$3" "
+                        /-->/ {
+                            split(\$1, a, /[:,]/); t = a[1]*3600 + a[2]*60 + a[3];
+                            in_win = (t >= s && t <= e); next
+                        }
+                        in_win && NF > 0 && \$0 !~ /^[0-9]+$/ { print \$0 }
+                    " "$f"
+                    break
+                fi
+            done
+        ' _ "$base_no_ext" "$start_sec" "$end_sec" 2>/dev/null || echo "")
+
+        if [[ -z "$srt_lines" ]]; then
+            return 1
+        fi
+        local dialogue
+        dialogue=$(echo "$srt_lines" | grep -Ev '^[[:space:]]*(\[.*\]|\(.*\)|♪.*)[[:space:]]*$' || true)
+        if [[ -n "$dialogue" ]]; then
+            return 0
+        else
+            return 1
+        fi
+    fi
+
+    local pkt_count
+    pkt_count=$(echo "$sub_text" | awk 'NF > 0 { c++ } END { print c+0 }')
+    [[ "$pkt_count" -gt 2 ]]
+}
+
+chapter_starts_with_dark_credits_frame() {
+    local file_path="$1"
+    local start_sec="$2"
+
+    local b_out
+    b_out=$(timeout 15s docker exec "$SILO_CONTAINER" ffmpeg -v info -nostdin \
+        -ss "$start_sec" -t "$CHAPTER_BLACKDETECT_SAMPLE_SECONDS" \
+        -i "$file_path" -an -sn \
+        -vf "blackdetect=d=0.4:pix_th=0.12:pic_th=0.88" \
+        -f null - 2>&1 || echo "")
+
+    echo "$b_out" | grep -q "black_start:"
+}
+
+inspect_and_apply_chapter_markers() {
+    local content_id="$1"
+    local display_name="$2"
+    local file_id="$3"
+    local file_path="$4"
+
+    if [[ "$ENABLE_CHAPTER_FIRST" != "true" ]] || [[ -z "$file_path" || -z "$file_id" ]]; then
+        return 1
+    fi
+
+    local probe_json
+    probe_json=$(timeout 10s docker exec "$SILO_CONTAINER" ffprobe -v quiet \
+        -print_format json -show_format -show_chapters "$file_path" 2>/dev/null || echo "")
+    if [[ -z "$probe_json" ]]; then
+        return 1
+    fi
+
+    local chap_count duration
+    chap_count=$(echo "$probe_json" | jq -r '(.chapters // []) | length' 2>/dev/null || echo 0)
+    duration=$(echo "$probe_json" | jq -r '.format.duration // "0"' 2>/dev/null || echo 0)
+    if [[ "$chap_count" -eq 0 ]]; then
+        return 1
+    fi
+
+    local is_movie="false"
+    if [[ "$content_id" == movie-* ]]; then
+        is_movie="true"
+    fi
+
+    # Step B: Check for explicit named chapters first (Intro / Opening / Credits / End Credits)
+    local named_eval
+    named_eval=$(echo "$probe_json" | jq -c \
+        --argjson dur "$duration" \
+        --argjson intro_max "$CHAPTER_INTRO_MAX_START_SECONDS" \
+        --argjson tail_win "$CHAPTER_TAIL_WINDOW_SECONDS" \
+        --argjson min_cred "$CHAPTER_MIN_CREDITS_SECONDS" '
+        (.chapters // []) as $ch |
+        ([ $ch[] | select((.tags.title // "") | test("^(intro|opening|opening credits|theme)$"; "i"))
+           | {s: (.start_time | tonumber), e: (.end_time | tonumber)}
+           | select(.s <= $intro_max and (.e - .s) >= 10 and (.e - .s) <= 210)
+        ][0] // null) as $intro |
+        ([ $ch[] | select((.tags.title // "") | test("^(credits|end credits|closing credits|mid[- ]?credits|post[- ]?credits)$"; "i"))
+           | {s: (.start_time | tonumber), e: (.end_time | tonumber)}
+           | select(.s >= ($dur - $tail_win) and (.e - .s) >= $min_cred)
+        ]) as $creds |
+        {intro: $intro, creds: $creds}
+    ' 2>/dev/null || echo "")
+
+    if [[ -n "$named_eval" ]]; then
+        local n_intro_s n_intro_e n_cred_cnt
+        n_intro_s=$(echo "$named_eval" | jq -r '.intro.s // empty')
+        n_intro_e=$(echo "$named_eval" | jq -r '.intro.e // empty')
+        n_cred_cnt=$(echo "$named_eval" | jq -r '.creds | length')
+
+        if [[ "$n_cred_cnt" -gt 0 ]] || [[ "$is_movie" == "false" && -n "$n_intro_s" ]]; then
+            local segs="[]" first_cs="" last_ce=""
+            if [[ -n "$n_intro_s" && "$is_movie" == "false" ]]; then
+                segs=$(echo "$segs" | jq -c --argjson s "$n_intro_s" --argjson e "$n_intro_e" \
+                    '. + [{"kind":"intro","start_seconds":$s,"end_seconds":$e}]')
+            fi
+            if [[ "$n_cred_cnt" -gt 0 ]]; then
+                first_cs=$(echo "$named_eval" | jq -r '.creds[0].s')
+                last_ce=$(echo "$named_eval" | jq -r '.creds[-1].e')
+                segs=$(echo "$segs" | jq -c --argjson creds "$(echo "$named_eval" | jq -c '.creds')" \
+                    '. + [$creds[] | {"kind":"credits","start_seconds":.s,"end_seconds":.e}]')
+            fi
+            write_chapter_markers_to_db "$file_id" "$n_intro_s" "$n_intro_e" "$first_cs" "$last_ce" "$segs"
+            log_worker "[CHAPTER:NAMED] Matched explicit chapters for ${display_name} (${content_id}) (intro=${n_intro_s:-none}, credits=${first_cs:-none}-${last_ce:-none}, segments=${n_cred_cnt})"
+            return 0
+        fi
+    fi
+
+    # Step C: For movies with generic numbered chapters ("Chapter 23", "Chapter 25"),
+    # inspect tail chapters via subtitle dialogue density + targeted 3s blackdetect at chapter start
+    if [[ "$is_movie" == "true" ]]; then
+        local tail_chapters
+        tail_chapters=$(echo "$probe_json" | jq -c \
+            --argjson dur "$duration" \
+            --argjson tail_win "$CHAPTER_TAIL_WINDOW_SECONDS" \
+            --argjson min_cred "$CHAPTER_MIN_CREDITS_SECONDS" '
+            [ (.chapters // [])[]
+              | {title: (.tags.title // ""), s: (.start_time | tonumber), e: (.end_time | tonumber)}
+              | select(.s >= ($dur - $tail_win) and (.e - .s) >= $min_cred)
+            ] | .[]
+        ' 2>/dev/null || echo "")
+
+        if [[ -z "$tail_chapters" ]]; then
+            return 1
+        fi
+
+        local matched_creds="[]"
+        while IFS= read -r ch_row; do
+            [[ -z "$ch_row" ]] && continue
+            local cs ce
+            cs=$(echo "$ch_row" | jq -r '.s')
+            ce=$(echo "$ch_row" | jq -r '.e')
+
+            if chapter_has_spoken_subtitles "$file_path" "$cs" "$ce"; then
+                continue
+            fi
+
+            if chapter_starts_with_dark_credits_frame "$file_path" "$cs"; then
+                matched_creds=$(echo "$matched_creds" | jq -c --argjson s "$cs" --argjson e "$ce" \
+                    '. + [{"kind":"credits","start_seconds":$s,"end_seconds":$e}]')
+            fi
+        done <<< "$tail_chapters"
+
+        local m_cnt
+        m_cnt=$(echo "$matched_creds" | jq -r 'length')
+        if [[ "$m_cnt" -gt 0 ]]; then
+            local first_cs last_ce
+            first_cs=$(echo "$matched_creds" | jq -r '.[0].start_seconds')
+            last_ce=$(echo "$matched_creds" | jq -r '.[-1].end_seconds')
+            write_chapter_markers_to_db "$file_id" "" "" "$first_cs" "$last_ce" "$matched_creds"
+            log_worker "[CHAPTER:TAIL-PROBE] Matched ${m_cnt} credit segment(s) for ${display_name} (${content_id}) (${first_cs}s-${last_ce}s)"
+            return 0
+        fi
+    fi
+
+    return 1
+}
+
+# --------------------------------------------------------------------------------------
+# 4.0 TARGETED ITEM & WATERMARK ENGINE (BACKGROUND WORKER)
+# --------------------------------------------------------------------------------------
+declare -A ATTEMPTED_MAP
 
 load_attempted_cache() {
-    ATTEMPTED_ITEMS=()
-    ATTEMPTED_CACHE_COUNT=0
-    if [[ -s "$ATTEMPTED_FILE" ]]; then
-        while IFS= read -r aid; do
-            if [[ -n "$aid" && -z "${ATTEMPTED_ITEMS[$aid]:-}" ]]; then
-                ATTEMPTED_ITEMS["$aid"]=1
-                ATTEMPTED_CACHE_COUNT=$(( ATTEMPTED_CACHE_COUNT + 1 ))
-            fi
+    ATTEMPTED_MAP=()
+    if [[ -f "$ATTEMPTED_FILE" ]]; then
+        while IFS= read -r cid; do
+            [[ -n "$cid" ]] && ATTEMPTED_MAP["$cid"]=1
         done < "$ATTEMPTED_FILE"
     fi
+
+    local db_ids synced=0
+    db_ids=$(silo_psql "
+        SELECT DISTINCT content_id
+        FROM media_files
+        WHERE content_id IS NOT NULL
+          AND content_id <> ''
+          AND (
+              (content_id LIKE 'episode-%' AND intro_start IS NOT NULL AND credits_start IS NOT NULL)
+              OR
+              (content_id LIKE 'movie-%' AND credits_start IS NOT NULL)
+          );
+    " || echo "")
+
+    if [[ -n "$db_ids" ]]; then
+        while IFS= read -r cid; do
+            [[ -z "$cid" ]] && continue
+            if [[ -z "${ATTEMPTED_MAP[$cid]:-}" ]]; then
+                ATTEMPTED_MAP["$cid"]=1
+                echo "$cid" >> "$ATTEMPTED_FILE"
+                synced=$((synced + 1))
+            fi
+        done <<< "$db_ids"
+    fi
+
+    log_worker "[CACHE] Loaded ${#ATTEMPTED_MAP[@]} complete/attempted items (${synced} synced from PostgreSQL)."
 }
 
 mark_item_attempted() {
-    local item_id="$1"
-    [[ -z "$item_id" ]] && return 0
-    if [[ -z "${ATTEMPTED_ITEMS[$item_id]:-}" ]]; then
-        ATTEMPTED_ITEMS["$item_id"]=1
-        ATTEMPTED_CACHE_COUNT=$(( ATTEMPTED_CACHE_COUNT + 1 ))
-        if [[ "$DRY_RUN" != "Y" ]]; then
-            echo "$item_id" >> "$ATTEMPTED_FILE"
-        fi
+    local cid="$1"
+    if [[ -z "${ATTEMPTED_MAP[$cid]:-}" ]]; then
+        ATTEMPTED_MAP["$cid"]=1
+        echo "$cid" >> "$ATTEMPTED_FILE"
     fi
 }
 
 load_watermarks() {
     NEWEST_ADDED_AT=""
     LAST_WATCHED_AT=""
-    BACKLOG_CURSOR=""
+    BACKLOG_LAST_ID=0
     BACKLOG_COMPLETE="false"
     if [[ -f "$WATERMARK_FILE" ]]; then
         source "$WATERMARK_FILE"
@@ -392,242 +577,211 @@ load_watermarks() {
 }
 
 save_watermarks() {
-    [[ "$DRY_RUN" == "Y" ]] && return 0
+    if [[ "$DRY_RUN" == "Y" ]]; then
+        return 0
+    fi
     local tmp_wm="${WATERMARK_FILE}.tmp"
     cat > "$tmp_wm" <<EOF
 NEWEST_ADDED_AT="${NEWEST_ADDED_AT}"
 LAST_WATCHED_AT="${LAST_WATCHED_AT}"
-BACKLOG_CURSOR="${BACKLOG_CURSOR}"
+BACKLOG_LAST_ID=${BACKLOG_LAST_ID:-0}
 BACKLOG_COMPLETE="${BACKLOG_COMPLETE}"
 EOF
     mv -f "$tmp_wm" "$WATERMARK_FILE"
 }
 
-item_needs_markers() {
-    local item_id="$1"
-    local mjson has_intro has_credits
-    mjson=$(curl -sf -m 8 -H "Authorization: Bearer $SILO_API_KEY" \
-        "${SILO_URL}/api/v2/markers/items/${item_id}" 2>/dev/null || echo "")
-    [[ -z "$mjson" ]] && return 1
-
-    has_intro=$(echo "$mjson" | jq -r '
-        if (.intro != null) or ((.markers // []) | any(.type == "intro" or .kind == "intro"))
-        then "true" else "false" end' 2>/dev/null || echo "false")
-    has_credits=$(echo "$mjson" | jq -r '
-        if (.credits != null) or ((.markers // []) | any(.type == "credits" or .kind == "credits"))
-        then "true" else "false" end' 2>/dev/null || echo "false")
-
-    [[ "$has_intro" == "false" || "$has_credits" == "false" ]]
-}
-
-queue_item_marker_redetect() {
-    local step_label="$1"
-    local item_id="$2"
-    local display_title="$3"
-
-    if [[ "$DRY_RUN" == "Y" ]]; then
-        log_worker "[DRY RUN] [${step_label}] Would queue marker detection for ${display_title} (${item_id})"
-        WORKER_QUEUED_COUNT=$(( WORKER_QUEUED_COUNT + 1 ))
-        return 0
-    fi
-
-    local resp job_id
-    resp=$(curl -sf -m 10 -X POST -H "Authorization: Bearer $SILO_API_KEY" \
-        "${SILO_URL}/api/v2/admin/items/${item_id}/redetect-markers" 2>/dev/null || echo "")
-
-    if [[ -n "$resp" ]]; then
-        job_id=$(echo "$resp" | jq -r '.job_id // .id // empty' 2>/dev/null || echo "")
-        [[ -n "$job_id" ]] && echo "$job_id" >> "$TRACKED_JOBS_FILE"
-        mark_item_attempted "$item_id"
-        WORKER_QUEUED_COUNT=$(( WORKER_QUEUED_COUNT + 1 ))
-        log_worker "[QUEUE:${step_label}] Started marker detection for ${display_title} (${item_id})"
-        return 0
-    else
-        log_worker "[WARN:${step_label}] Failed or empty response queuing marker detection for ${display_title} (${item_id})"
-        return 1
-    fi
-}
-
-### Strict slot guard: keeps 0 queued items ahead of Silo's active chromaprint ffmpeg workers
-wait_for_worker_slot_and_guard() {
-    local idle_polls=0
+wait_for_worker_slot() {
     while true; do
         if ! is_within_schedule_window; then
-            log_worker "[STOP] Schedule window closed — stopping background marker worker."
-            cancel_tracked_marker_jobs
-            exit 0
+            return 1
         fi
-
         local streams
         streams=$(get_total_active_streams)
         if [[ "$streams" -gt 0 ]]; then
-            log_worker "[PAUSE] Active playback detected (${streams} stream(s)) — stopping background marker worker."
-            cancel_tracked_marker_jobs
-            exit 0
+            return 1
         fi
-
-        read -r silo_jobs tracked_jobs < <(get_marker_job_counts)
-        local ffmpeg_cnt cur_covered completed_delta inflight_est
-        ffmpeg_cnt=$(get_silo_marker_ffmpeg_count)
-        cur_covered=$(get_covered_files_count)
-        cur_covered=${cur_covered:-$WORKER_START_COVERED}
-        completed_delta=$(( cur_covered - WORKER_START_COVERED ))
-        [[ "$completed_delta" -lt 0 ]] && completed_delta=0
-        inflight_est=$(( WORKER_QUEUED_COUNT - completed_delta ))
-
-        if [[ "$silo_jobs" -lt "$MAX_CONCURRENT_JOBS" ]] && [[ "$ffmpeg_cnt" -lt "$MAX_CONCURRENT_JOBS" ]]; then
-            if [[ "$inflight_est" -lt "$MAX_CONCURRENT_JOBS" ]] || [[ "$ffmpeg_cnt" -eq 0 && "$idle_polls" -ge 1 ]]; then
-                return 0
-            fi
+        local active_ff
+        active_ff=$(get_silo_chromaprint_count)
+        if [[ "$active_ff" -lt "$MAX_CONCURRENT_JOBS" ]]; then
+            return 0
         fi
-
-        idle_polls=$(( idle_polls + 1 ))
         sleep 3
     done
 }
 
-process_candidate_item() {
+queue_item_for_markers() {
     local step_label="$1"
-    local item_json="$2"
-    local item_id title series_name season_num ep_num display_title
+    local content_id="$2"
+    local display_name="$3"
+    local file_id="${4:-}"
+    local file_path="${5:-}"
 
-    item_id=$(echo "$item_json" | jq -r '.content_id // .id // empty')
-    [[ -z "$item_id" ]] && return 0
+    [[ -z "$content_id" ]] && return 0
+    [[ -n "${ATTEMPTED_MAP[$content_id]:-}" ]] && return 0
 
-    if [[ -n "${ATTEMPTED_ITEMS[$item_id]:-}" ]]; then
-        WORKER_SKIPPED_COUNT=$(( WORKER_SKIPPED_COUNT + 1 ))
-        if (( WORKER_SKIPPED_COUNT % 100 == 0 )); then
-            log_worker "[AUDIT] Fast-skipped ${WORKER_SKIPPED_COUNT} already-processed items (backlog cursor active)..."
+    if ! wait_for_worker_slot; then
+        return 1
+    fi
+
+    if [[ -z "$file_id" || -z "$file_path" ]]; then
+        local db_row
+        db_row=$(silo_psql "
+            SELECT id || '|' || file_path
+            FROM media_files
+            WHERE content_id = '${content_id//\'/\'\'}'
+            LIMIT 1;
+        " || echo "")
+        if [[ -n "$db_row" ]]; then
+            file_id="${db_row%%|*}"
+            file_path="${db_row#*|}"
         fi
+    fi
+
+    # If display_name wasn't provided (or fell back to content_id), use the media filename
+    if [[ -z "$display_name" || "$display_name" == "$content_id" ]] && [[ -n "$file_path" ]]; then
+        display_name="${file_path##*/}"
+    fi
+
+    # 1. Chapter-First Inspection (fast header/subtitle/boundary check)
+    if inspect_and_apply_chapter_markers "$content_id" "$display_name" "$file_id" "$file_path"; then
+        mark_item_attempted "$content_id"
         return 0
     fi
 
-    title=$(echo "$item_json" | jq -r '.title // .name // "Unknown"')
-    series_name=$(echo "$item_json" | jq -r '.series_title // .show_title // empty')
-    season_num=$(echo "$item_json" | jq -r '.season_number // empty')
-    ep_num=$(echo "$item_json" | jq -r '.episode_number // empty')
-
-    if [[ -n "$series_name" && -n "$season_num" && -n "$ep_num" ]]; then
-        display_title="${series_name} S${season_num}E${ep_num} - ${title}"
-    else
-        display_title="${title}"
+    # 2. Fallback to Silo's standard targeted redetect-markers endpoint
+    if [[ "$DRY_RUN" == "Y" ]]; then
+        log_worker "[QUEUE:${step_label}] Would trigger fallback marker detection for ${display_name} (${content_id})"
+        mark_item_attempted "$content_id"
+        return 0
     fi
 
-    if item_needs_markers "$item_id"; then
-        wait_for_worker_slot_and_guard
-        queue_item_marker_redetect "$step_label" "$item_id" "$display_title" || true
-        sleep 1
+    local resp
+    resp=$(curl -sf -m 15 -X POST -H "Authorization: Bearer $SILO_API_KEY" \
+        "${SILO_URL}/api/v2/admin/items/${content_id}/redetect-markers" 2>/dev/null || echo "")
+
+    if [[ -n "$resp" ]]; then
+        log_worker "[QUEUE:${step_label}] Started fallback marker detection for ${display_name} (${content_id})"
     else
-        mark_item_attempted "$item_id"
-        WORKER_SKIPPED_COUNT=$(( WORKER_SKIPPED_COUNT + 1 ))
-        if (( WORKER_SKIPPED_COUNT % 100 == 0 )); then
-            log_worker "[AUDIT] Audited ${WORKER_SKIPPED_COUNT} items with existing markers..."
-        fi
+        log_worker "[WARN:${step_label}] Failed or empty response queuing marker detection for ${display_name} (${content_id})"
     fi
+
+    mark_item_attempted "$content_id"
+    sleep 1
+    return 0
 }
 
 run_step1_new_arrivals() {
-    local url="${SILO_URL}/api/v2/admin/catalog/items?limit=200"
-    [[ -n "$NEWEST_ADDED_AT" ]] && url="${url}&added_after=${NEWEST_ADDED_AT}"
+    local rows newest_seen="$NEWEST_ADDED_AT" extra_where=""
+    if [[ -n "$NEWEST_ADDED_AT" ]]; then
+        extra_where="AND created_at > '${NEWEST_ADDED_AT}'"
+    fi
 
-    local items_json count max_added=""
-    items_json=$(curl -sf -m 15 -H "Authorization: Bearer $SILO_API_KEY" "$url" 2>/dev/null || echo "")
-    [[ -z "$items_json" ]] && return 0
+    rows=$(silo_psql "
+        SELECT id || '|' || content_id || '|' || COALESCE(NULLIF(regexp_replace(file_path, '^.*/', ''), ''), content_id) || '|' || created_at || '|' || file_path
+        FROM media_files
+        WHERE content_id IS NOT NULL
+          AND (
+              (content_id LIKE 'episode-%' AND (intro_start IS NULL OR credits_start IS NULL))
+              OR
+              (content_id LIKE 'movie-%' AND credits_start IS NULL)
+          )
+          ${extra_where}
+        ORDER BY created_at DESC
+        LIMIT 50;
+    " || echo "")
 
-    count=$(echo "$items_json" | jq -r '(.items // []) | length' 2>/dev/null || echo 0)
-    [[ "$count" -eq 0 ]] && return 0
+    if [[ -z "$rows" ]]; then
+        return 0
+    fi
 
-    max_added=$(echo "$items_json" | jq -r '[.items[]?.added_at // empty] | max // empty' 2>/dev/null || echo "")
-
-    while IFS= read -r row; do
-        [[ -z "$row" ]] && continue
-        local itype
-        itype=$(echo "$row" | jq -r '.type // empty')
-        if [[ "$itype" == "movie" || "$itype" == "episode" ]]; then
-            process_candidate_item "STEP1-NEW" "$row"
+    while IFS='|' read -r fid cid title created_at fpath; do
+        [[ -z "$cid" ]] && continue
+        if [[ -z "$newest_seen" || "$created_at" > "$newest_seen" ]]; then
+            newest_seen="$created_at"
         fi
-    done < <(echo "$items_json" | jq -c '(.items // [])[]')
+        queue_item_for_markers "STEP1-NEW" "$cid" "$title" "$fid" "$fpath" || return 1
+    done <<< "$rows"
 
-    if [[ -n "$max_added" && ( -z "$NEWEST_ADDED_AT" || "$max_added" > "$NEWEST_ADDED_AT" ) ]]; then
-        NEWEST_ADDED_AT="$max_added"
+    if [[ -n "$newest_seen" && "$newest_seen" != "$NEWEST_ADDED_AT" ]]; then
+        NEWEST_ADDED_AT="$newest_seen"
         save_watermarks
     fi
+    return 0
 }
 
 run_step2_newly_watched() {
-    local hist_json newest_watch=""
-    hist_json=$(curl -sf -m 15 -H "Authorization: Bearer $SILO_API_KEY" \
-        "${SILO_URL}/api/v2/admin/playback-history?limit=100" 2>/dev/null || echo "")
-    [[ -z "$hist_json" ]] && return 0
+    local hist_json newest_watch="$LAST_WATCHED_AT"
+    hist_json=$(curl -sf -m 10 -H "Authorization: Bearer $SILO_API_KEY" \
+        "${SILO_URL}/api/v2/admin/playback-history?limit=40" 2>/dev/null || echo "")
+    if [[ -z "$hist_json" ]]; then
+        return 0
+    fi
 
-    newest_watch=$(echo "$hist_json" | jq -r '[.items[]?.started_at // empty] | max // empty' 2>/dev/null || echo "")
+    local parsed_lines
+    parsed_lines=$(echo "$hist_json" | jq -r '
+        (.items // [])
+        | .[]
+        | select(.media_item_id != null and ((.media_item_id | startswith("episode-")) or (.media_item_id | startswith("movie-"))))
+        | [
+            .media_item_id,
+            (.started_at // .ended_at // "-"),
+            (.media_title // .series_title // .media_item_id)
+          ] | @tsv
+    ' 2>/dev/null || echo "")
 
-    declare -A SEEN_ITEMS=()
-    while IFS= read -r entry; do
-        [[ -z "$entry" ]] && continue
-        local started_at item_id
-        started_at=$(echo "$entry" | jq -r '.started_at // empty')
-        if [[ -n "$LAST_WATCHED_AT" && -n "$started_at" && ! "$started_at" > "$LAST_WATCHED_AT" ]]; then
-            break
+    while IFS=$'\t' read -r cid ts title; do
+        [[ -z "$cid" ]] && continue
+        if [[ -n "$LAST_WATCHED_AT" && "$ts" != "-" && "$ts" < "$LAST_WATCHED_AT" ]]; then
+            continue
         fi
-
-        item_id=$(echo "$entry" | jq -r '.media_item_id // empty')
-        if [[ -n "$item_id" && -z "${SEEN_ITEMS[$item_id]:-}" ]]; then
-            SEEN_ITEMS["$item_id"]=1
-            local detail_json item_obj
-            detail_json=$(curl -sf -m 10 -H "Authorization: Bearer $SILO_API_KEY" \
-                "${SILO_URL}/api/v2/admin/catalog/items?limit=1&content_ids=${item_id}" 2>/dev/null || echo "")
-            item_obj=$(echo "$detail_json" | jq -c '.items[0] // empty' 2>/dev/null || echo "")
-            if [[ -n "$item_obj" ]]; then
-                process_candidate_item "STEP2-WATCHED" "$item_obj"
-            fi
+        if [[ "$ts" != "-" && ( -z "$newest_watch" || "$ts" > "$newest_watch" ) ]]; then
+            newest_watch="$ts"
         fi
-    done < <(echo "$hist_json" | jq -c '(.items // [])[]')
+        queue_item_for_markers "STEP2-WATCHED" "$cid" "$title" || return 1
+    done <<< "$parsed_lines"
 
-    if [[ -n "$newest_watch" && ( -z "$LAST_WATCHED_AT" || "$newest_watch" > "$LAST_WATCHED_AT" ) ]]; then
+    if [[ -n "$newest_watch" && "$newest_watch" != "$LAST_WATCHED_AT" ]]; then
         LAST_WATCHED_AT="$newest_watch"
         save_watermarks
     fi
+    return 0
 }
 
 run_step3_backlog_walk() {
-    [[ "$BACKLOG_COMPLETE" == "true" ]] && return 0
+    if [[ "$BACKLOG_COMPLETE" == "true" ]]; then
+        return 0
+    fi
 
-    local query_url="${SILO_URL}/api/v2/admin/catalog/items?limit=200"
-    [[ -n "$BACKLOG_CURSOR" ]] && query_url="${query_url}&cursor=${BACKLOG_CURSOR}"
+    local rows last_id="${BACKLOG_LAST_ID:-0}"
+    rows=$(silo_psql "
+        SELECT id || '|' || content_id || '|' || COALESCE(NULLIF(regexp_replace(file_path, '^.*/', ''), ''), content_id) || '|' || file_path
+        FROM media_files
+        WHERE id > ${last_id}
+          AND content_id IS NOT NULL
+          AND (
+              (content_id LIKE 'episode-%' AND (intro_start IS NULL OR credits_start IS NULL))
+              OR
+              (content_id LIKE 'movie-%' AND credits_start IS NULL)
+          )
+        ORDER BY id ASC
+        LIMIT 50;
+    " || echo "")
 
-    local items_json count next_cursor has_more
-    items_json=$(curl -sf -m 15 -H "Authorization: Bearer $SILO_API_KEY" "$query_url" 2>/dev/null || echo "")
-    [[ -z "$items_json" ]] && return 0
-
-    count=$(echo "$items_json" | jq -r '(.items // []) | length' 2>/dev/null || echo 0)
-    next_cursor=$(echo "$items_json" | jq -r '.page.next_cursor // empty' 2>/dev/null || echo "")
-    has_more=$(echo "$items_json" | jq -r '.page.has_more // false' 2>/dev/null || echo "false")
-
-    if [[ "$count" -eq 0 ]]; then
+    if [[ -z "$rows" ]]; then
         BACKLOG_COMPLETE="true"
         save_watermarks
         log_worker "[COMPLETE] Historical backlog walk finished (BACKLOG_COMPLETE=true)."
         return 0
     fi
 
-    while IFS= read -r row; do
-        [[ -z "$row" ]] && continue
-        local itype
-        itype=$(echo "$row" | jq -r '.type // empty')
-        if [[ "$itype" == "movie" || "$itype" == "episode" ]]; then
-            process_candidate_item "STEP3-BACKLOG" "$row"
-        fi
-    done < <(echo "$items_json" | jq -c '(.items // [])[]')
+    while IFS='|' read -r fid cid title fpath; do
+        [[ -z "$fid" || -z "$cid" ]] && continue
+        queue_item_for_markers "STEP3-BACKLOG" "$cid" "$title" "$fid" "$fpath" || return 1
+        BACKLOG_LAST_ID="$fid"
+        save_watermarks
+    done <<< "$rows"
 
-    if [[ -n "$next_cursor" ]]; then
-        BACKLOG_CURSOR="$next_cursor"
-        save_watermarks
-    elif [[ "$has_more" != "true" ]]; then
-        BACKLOG_COMPLETE="true"
-        save_watermarks
-        log_worker "[COMPLETE] Historical backlog walk finished (BACKLOG_COMPLETE=true)."
-    fi
+    return 0
 }
 
 run_worker_loop() {
@@ -635,162 +789,143 @@ run_worker_loop() {
     if ! flock -n 8; then
         exit 0
     fi
+
     echo $$ > "$WORKER_PID_FILE"
     trap 'rm -f "$WORKER_PID_FILE"; flock -u 8 2>/dev/null || true' EXIT INT TERM HUP
 
     load_watermarks
     load_attempted_cache
-    WORKER_START_COVERED=$(get_covered_files_count)
-    WORKER_START_COVERED=${WORKER_START_COVERED:-0}
-    ensure_markers_mode_both || true
-    log_worker "[WORKER] Started background marker worker (PID: $$, Cached: ${ATTEMPTED_CACHE_COUNT}, Covered: ${WORKER_START_COVERED}, Cursor set: $( [[ -n "$BACKLOG_CURSOR" ]] && echo yes || echo no ))."
+
+    local covered_now
+    covered_now=$(silo_psql "SELECT COUNT(*) FROM media_files WHERE intro_start IS NOT NULL OR credits_start IS NOT NULL OR jsonb_array_length(COALESCE(marker_segments, '[]'::jsonb)) > 0;" || echo "?")
+    log_worker "[WORKER] Started background marker worker (PID: $$, ChapterFirst: ${ENABLE_CHAPTER_FIRST}, Cached: ${#ATTEMPTED_MAP[@]}, Covered: ${covered_now}, Backlog ID WM: ${BACKLOG_LAST_ID})."
 
     while true; do
         if ! is_within_schedule_window; then
             log_worker "[STOP] Outside schedule window — exiting background worker."
-            cancel_tracked_marker_jobs
             break
         fi
 
         local streams
         streams=$(get_total_active_streams)
         if [[ "$streams" -gt 0 ]]; then
-            log_worker "[PAUSE] Active playback detected (${streams} stream(s)) — exiting background worker."
-            cancel_tracked_marker_jobs
+            log_worker "[PAUSE] Active playback detected (${streams} stream(s)) — stopping chromaprint workers and exiting."
+            kill_silo_chromaprint_ffmpeg
             break
         fi
 
         cancel_global_marker_task_if_running
-        run_step1_new_arrivals
-        run_step2_newly_watched
-        run_step3_backlog_walk
+        run_step1_new_arrivals || break
+        run_step2_newly_watched || break
+        run_step3_backlog_walk || break
 
         sleep "$WORKER_POLL_SECONDS"
     done
 }
 
-###### --------------------------------------------------------------------------------------
-###### 4.0 FOREGROUND CRON CONTROLLER (RUNS EVERY 1 MINUTE)
-###### --------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------
+# 5.0 FOREGROUND CRON CONTROLLER (RUNS EVERY 1 MINUTE)
+# --------------------------------------------------------------------------------------
 if [[ "${1:-}" == "--worker" ]]; then
     run_worker_loop
     exit 0
 fi
 
-### Handle optional FORCE_RESET="Y"
+# Handle optional FORCE_RESET="Y"
 if [[ "$FORCE_RESET" == "Y" ]]; then
-    log_console "[RESET] FORCE_RESET=Y — stopping worker, clearing watermarks & cache..."
+    log_console "[RESET] FORCE_RESET=Y — stopping worker, clearing watermarks, cache & worker log..."
     stop_background_worker
-    rm -f "$WATERMARK_FILE" "$STATE_FILE" "$ATTEMPTED_FILE"
+    kill_silo_chromaprint_ffmpeg
+    rm -f "$WATERMARK_FILE" "$STATE_FILE" "$ATTEMPTED_FILE" "$LOG_FILE" "${LOG_FILE}.old"
+    touch "$ATTEMPTED_FILE"
 fi
 
-### --- LIBRARY MARKER COVERAGE TELEMETRY (OUTPUTTED ON EVERY RUN) ---
-MARKER_STATS=$(timeout 3s docker exec -u "$SILO_DB_USER" "$SILO_CONTAINER" psql -U "$SILO_DB_USER" -d "$SILO_DB_NAME" -Atc "
-SELECT
-  'Library marker coverage: ' ||
-  COUNT(*) FILTER (WHERE intro_start IS NOT NULL OR credits_start IS NOT NULL OR jsonb_array_length(COALESCE(marker_segments, '[]'::jsonb)) > 0) ||
-  ' / ' || COUNT(*) ||
-  ' (' || ROUND(100.0 * COUNT(*) FILTER (WHERE intro_start IS NOT NULL OR credits_start IS NOT NULL OR jsonb_array_length(COALESCE(marker_segments, '[]'::jsonb)) > 0) / NULLIF(COUNT(*), 0), 1) || '%)' ||
-  ' | Intros: ' || COUNT(*) FILTER (WHERE intro_start IS NOT NULL) ||
-  ' | Credits: ' || COUNT(*) FILTER (WHERE credits_start IS NOT NULL)
-FROM media_files;
-" 2>/dev/null || echo "")
-
-if [[ -n "$MARKER_STATS" ]]; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $MARKER_STATS"
-fi
-
-### Quiet API reachability check
-if ! check_silo_api_reachable; then
-    log_console "[SKIP] Silo API (${SILO_URL}) is unreachable — standing by."
+if ! check_silo_container_running; then
+    log_console "[SKIP] Silo container (${SILO_CONTAINER}) is not running."
     exit 0
 fi
 
-cancel_global_marker_task_if_running
+# --- LIBRARY MARKER COVERAGE TELEMETRY (OUTPUTTED ON EVERY RUN) ---
+MARKER_STATS=$(timeout 3s docker exec -u "$SILO_DB_USER" "$SILO_CONTAINER" psql -U "$SILO_DB_USER" -d "$SILO_DB_NAME" -Atc "
+    SELECT 'Library marker coverage: ' ||
+           COUNT(*) FILTER (WHERE intro_start IS NOT NULL OR credits_start IS NOT NULL OR jsonb_array_length(COALESCE(marker_segments, '[]'::jsonb)) > 0) ||
+           ' / ' || COUNT(*) ||
+           ' (' || ROUND(100.0 * COUNT(*) FILTER (WHERE intro_start IS NOT NULL OR credits_start IS NOT NULL OR jsonb_array_length(COALESCE(marker_segments, '[]'::jsonb)) > 0) / NULLIF(COUNT(*), 0), 1) || '%)' ||
+           ' | Intros: ' || COUNT(*) FILTER (WHERE intro_start IS NOT NULL) ||
+           ' | Credits: ' || COUNT(*) FILTER (WHERE credits_start IS NOT NULL)
+    FROM media_files;
+" 2>/dev/null || echo "")
+
+if [[ -n "$MARKER_STATS" ]]; then
+    log_console "$MARKER_STATS"
+fi
+
+# --- SCHEDULE & PLAYBACK GUARD EVALUATION ---
+WINDOW_LABEL=$(get_today_window_label)
+ACTIVE_STREAMS=$(get_total_active_streams)
+ACTIVE_CHROMA=$(get_silo_chromaprint_count)
+NOW_EPOCH=$(date +%s)
 
 LAST_STREAM_EPOCH=0
-LAST_APPLIED_STATE=""
-[[ -f "$STATE_FILE" ]] && source "$STATE_FILE"
+if [[ -f "$STATE_FILE" ]]; then
+    source "$STATE_FILE"
+fi
 
-NOW_EPOCH=$(date +%s)
-WINDOW_LABEL=$(get_today_window_label)
-PLEX_COUNT=$(get_plex_streams)
-EMBY_COUNT=$(get_emby_streams)
-SILO_COUNT=$(get_silo_streams)
-TOTAL_STREAMS=$(( PLEX_COUNT + EMBY_COUNT + SILO_COUNT ))
+if [[ "$ACTIVE_STREAMS" -gt 0 ]]; then
+    if [[ "$DRY_RUN" != "Y" ]]; then
+        echo "LAST_STREAM_EPOCH=${NOW_EPOCH}" > "$STATE_FILE"
+    fi
+    if is_worker_running >/dev/null || [[ "$ACTIVE_CHROMA" -gt 0 ]]; then
+        log_console "[PAUSE] Active playback detected (${ACTIVE_STREAMS} stream(s)) — stopping marker workers."
+        stop_background_worker
+        kill_silo_chromaprint_ffmpeg
+    else
+        log_console "[IDLE] Active playback detected (${ACTIVE_STREAMS} stream(s)) — marker detection paused."
+    fi
+    exit 0
+fi
 
-if is_within_schedule_window; then
-    IN_WINDOW="true"
+if ! is_within_schedule_window; then
+    if is_worker_running >/dev/null || [[ "$ACTIVE_CHROMA" -gt 0 ]]; then
+        log_console "[STOP] Outside schedule window (${WINDOW_LABEL}) — stopping marker workers."
+        stop_background_worker
+        kill_silo_chromaprint_ffmpeg
+    else
+        log_console "[IDLE] Outside schedule window (${WINDOW_LABEL}) — marker detection inactive."
+    fi
+    exit 0
+fi
+
+# Enforce post-playback cooldown before resuming
+ELAPSED_SINCE_STREAM=$(( NOW_EPOCH - LAST_STREAM_EPOCH ))
+if [[ "$LAST_STREAM_EPOCH" -gt 0 && "$ELAPSED_SINCE_STREAM" -lt "$RESUME_COOLDOWN_SECONDS" ]]; then
+    REMAINING_COOLDOWN=$(( RESUME_COOLDOWN_SECONDS - ELAPSED_SINCE_STREAM ))
+    log_console "[COOLDOWN] Waiting ${REMAINING_COOLDOWN}s after last stream before resuming marker detection."
+    exit 0
+fi
+
+if ! check_silo_api_reachable; then
+    log_console "[WARN] Silo API (${SILO_URL}) not reachable yet — skipping launch."
+    exit 0
+fi
+
+log_console "[ACTIVE] Inside schedule window (${WINDOW_LABEL}), no active streams (Active chromaprint ffmpeg: ${ACTIVE_CHROMA})."
+
+if EXISTING_PID=$(is_worker_running); then
+    UPTIME=$(get_worker_uptime "$EXISTING_PID")
+    log_console "[WORKER] Already running (PID: ${EXISTING_PID}, uptime: ${UPTIME}, active chromaprint ffmpeg: ${ACTIVE_CHROMA}) — skipping duplicate launch."
 else
-    IN_WINDOW="false"
-fi
-
-read -r SILO_ACTIVE_JOBS TRACKED_ACTIVE_JOBS < <(get_marker_job_counts)
-MARKER_FFMPEG_JOBS=$(get_silo_marker_ffmpeg_count)
-
-### --- DECISION MATRIX ---
-if [[ "$TOTAL_STREAMS" -gt 0 ]]; then
-    LAST_STREAM_EPOCH="$NOW_EPOCH"
-    stop_background_worker
-    ensure_markers_mode_both || true
-
-    if [[ "$LAST_APPLIED_STATE" != "PAUSED_PLAYBACK" ]]; then
-        log_console "[PAUSED] Active playback detected (Plex: ${PLEX_COUNT}, Emby: ${EMBY_COUNT}, Silo: ${SILO_COUNT}) — background marker worker stopped."
-        LAST_APPLIED_STATE="PAUSED_PLAYBACK"
+    if [[ "$DRY_RUN" == "Y" ]]; then
+        log_console "[WORKER] Would launch detached background marker worker."
     else
-        log_console "[HOLD] Playback still active (Plex: ${PLEX_COUNT}, Emby: ${EMBY_COUNT}, Silo: ${SILO_COUNT}) — worker stopped."
-    fi
-
-elif [[ "$IN_WINDOW" == "false" ]]; then
-    stop_background_worker
-    ensure_markers_mode_both || true
-
-    if [[ "$LAST_APPLIED_STATE" != "OUTSIDE_WINDOW" ]]; then
-        log_console "[STOPPED] Outside schedule window (${WINDOW_LABEL}) — background marker worker stopped."
-        LAST_APPLIED_STATE="OUTSIDE_WINDOW"
-    else
-        log_console "[IDLE] Outside schedule window (${WINDOW_LABEL}) — worker stopped."
-    fi
-
-else
-    ELAPSED_SINCE_STREAM=$(( NOW_EPOCH - LAST_STREAM_EPOCH ))
-
-    if [[ "$LAST_STREAM_EPOCH" -gt 0 ]] && [[ "$ELAPSED_SINCE_STREAM" -lt "$RESUME_COOLDOWN_SECONDS" ]]; then
-        REMAINING=$(( RESUME_COOLDOWN_SECONDS - ELAPSED_SINCE_STREAM ))
-        log_console "[COOLDOWN] Playback ended — waiting ${REMAINING}s before launching marker worker."
-        LAST_APPLIED_STATE="COOLDOWN"
-    else
-        ensure_markers_mode_both || true
-        log_console "[ACTIVE] Inside schedule window (${WINDOW_LABEL}), no active streams (Active chromaprint ffmpeg: ${MARKER_FFMPEG_JOBS})."
-        LAST_APPLIED_STATE="ACTIVE_SCAN"
-
-        if WORKER_PID=$(is_worker_running); then
-            WORKER_UPTIME=$(get_worker_uptime "$WORKER_PID")
-            log_console "[WORKER] Already running (PID: ${WORKER_PID}, uptime: ${WORKER_UPTIME}, active chromaprint ffmpeg: ${MARKER_FFMPEG_JOBS}) — skipping duplicate launch."
-        else
-            if [[ "$DRY_RUN" == "Y" ]]; then
-                log_console "[DRY RUN] Would launch background marker worker."
-            else
-                nohup bash "$0" --worker >>"$LOG_FILE" 2>&1 &
-                sleep 0.3
-                NEW_PID=$(is_worker_running || echo "$!")
-                log_console "[WORKER] Launched background marker worker (PID: ${NEW_PID})."
-            fi
-        fi
-
-        if [[ -s "$LOG_FILE" ]]; then
-            echo "--- Recent Worker Activity (${LOG_FILE}) ---"
-            tail -n 5 "$LOG_FILE" | grep -v '\[PAUSE\]' || true
-        fi
+        nohup "$0" --worker >/dev/null 2>&1 &
+        NEW_PID=$!
+        sleep 1
+        log_console "[WORKER] Launched background marker worker (PID: ${NEW_PID})."
     fi
 fi
 
-### Persist foreground state
-if [[ "$DRY_RUN" == "N" ]]; then
-    cat > "$STATE_FILE" <<EOF
-LAST_STREAM_EPOCH=${LAST_STREAM_EPOCH}
-LAST_APPLIED_STATE="${LAST_APPLIED_STATE}"
-EOF
+if [[ -f "$LOG_FILE" ]]; then
+    echo "--- Recent Worker Activity (${LOG_FILE}) ---"
+    tail -n 6 "$LOG_FILE"
 fi
-
-exit 0
