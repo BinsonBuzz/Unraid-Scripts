@@ -19,16 +19,16 @@ FORCE_RESET="N"                                       # "Y" = reset watermarks &
 
 ##### --- Schedule Windows (Europe/London, 24h HH:MM) ---
 WEEKDAY_START="02:00"                                 # Mon-Fri window start
-WEEKDAY_END="17:00"                                   # Mon-Fri window end
+WEEKDAY_END="18:00"                                   # Mon-Fri window end
 WEEKEND_START="03:00"                                 # Sat-Sun window start
 WEEKEND_END="11:00"                                   # Sat-Sun window end
 
 ##### --- Concurrency, Cooldown & Playback Behavior ---
-MAX_CONCURRENT_JOBS=4                                 # Max concurrent active Silo marker ffmpeg workers
+MAX_CONCURRENT_JOBS=2
 RESUME_COOLDOWN_SECONDS=120                           # Wait 2 mins after last stream stops before resuming
 COUNT_PAUSED_AS_ACTIVE="false"                        # "true" = paused streams block background scanning
 WORKER_POLL_SECONDS=15                                # How often background worker re-checks streams/window
-QUEUE_PACING_SECONDS=2                                # Pause between queued fallback API items
+QUEUE_PACING_SECONDS=1
 
 ##### --- Chapter-First Scout & IFD Process Naming ---
 IFD_JOB_NAME="silo skip markers"                      # Process name shown in InfiniDysk (IFD) for script probes
@@ -114,6 +114,7 @@ save_state() {
     local tmp_st="${STATE_FILE}.tmp"
     cat > "$tmp_st" <<EOF
 LAST_ACTIVE_EPOCH=${LAST_ACTIVE_EPOCH}
+LAST_WINDOW_ID="${LAST_WINDOW_ID:-}"
 EOF
     mv -f "$tmp_st" "$STATE_FILE"
 }
@@ -143,11 +144,11 @@ EOF
 seed_attempted_cache_from_db() {
     local db_ids
     db_ids=$(docker exec -u "$SILO_DB_USER" "$SILO_CONTAINER" psql -U "$SILO_DB_USER" -d "$SILO_DB_NAME" -t -A -c "
-        SELECT content_id
+        SELECT COALESCE(episode_id, content_id)
         FROM media_files
         WHERE content_id IS NOT NULL
           AND (
-              (content_id LIKE 'episode-%' AND intro_start IS NOT NULL AND credits_start IS NOT NULL)
+              (episode_id IS NOT NULL AND intro_start IS NOT NULL AND credits_start IS NOT NULL)
               OR (
                   content_id LIKE 'movie-%'
                   AND credits_start IS NOT NULL
@@ -180,13 +181,61 @@ mark_item_attempted() {
     fi
 }
 
+TRANSIENT_RETRY_FILE="${BASE_DIR}/transient_retry_items.tsv"
+MAX_TRANSIENT_RETRIES=3
+declare -A TRANSIENT_RETRY_MAP=()
+
+load_transient_retries() {
+    TRANSIENT_RETRY_MAP=()
+    [[ "$DRY_RUN" != "Y" ]] && touch "$TRANSIENT_RETRY_FILE"
+    while IFS='	' read -r cid cnt; do
+        [[ -n "$cid" && -n "$cnt" ]] && TRANSIENT_RETRY_MAP["$cid"]="$cnt"
+    done < "$TRANSIENT_RETRY_FILE"
+}
+
+write_transient_retries() {
+    [[ "$DRY_RUN" == "Y" ]] && return 0
+    local tmp="${TRANSIENT_RETRY_FILE}.tmp"
+    : > "$tmp"
+    for cid in "${!TRANSIENT_RETRY_MAP[@]}"; do
+        printf "%s\t%s\n" "$cid" "${TRANSIENT_RETRY_MAP[$cid]}" >> "$tmp"
+    done
+    mv -f "$tmp" "$TRANSIENT_RETRY_FILE"
+}
+
+is_transient_http_code() {
+    case "${1:-}" in
+        000|000000|429|500|502|503|504) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+handle_transient_http() {
+    local step_label="$1"
+    local content_id="$2"
+    local display_name="$3"
+    local http_code="$4"
+
+    local count=$(( ${TRANSIENT_RETRY_MAP[$content_id]:-0} + 1 ))
+    if [[ "$count" -lt "$MAX_TRANSIENT_RETRIES" ]]; then
+        TRANSIENT_RETRY_MAP["$content_id"]="$count"
+        write_transient_retries
+        log_worker "[RETRY:${step_label}] HTTP ${http_code} (${count}/${MAX_TRANSIENT_RETRIES}) for ${display_name} (${content_id})"
+    else
+        unset 'TRANSIENT_RETRY_MAP[$content_id]'
+        write_transient_retries
+        log_worker "[SKIP:${step_label}] HTTP ${http_code} after ${MAX_TRANSIENT_RETRIES} retries for ${display_name} (${content_id}) — marking attempted"
+        mark_item_attempted "$content_id"
+    fi
+}
+
 print_library_coverage() {
     local stats
     stats=$(docker exec -u "$SILO_DB_USER" "$SILO_CONTAINER" psql -U "$SILO_DB_USER" -d "$SILO_DB_NAME" -t -A -F'|' -c "
         SELECT
-            COUNT(*) FILTER (WHERE content_id LIKE 'movie-%' OR content_id LIKE 'episode-%') AS total,
+            COUNT(*) FILTER (WHERE content_id LIKE 'movie-%' OR episode_id IS NOT NULL) AS total,
             COUNT(*) FILTER (
-                WHERE (content_id LIKE 'movie-%' OR content_id LIKE 'episode-%')
+                WHERE (content_id LIKE 'movie-%' OR episode_id IS NOT NULL)
                   AND (intro_start IS NOT NULL OR credits_start IS NOT NULL)
             ) AS detected,
             COUNT(*) FILTER (WHERE intro_start IS NOT NULL) AS intros,
@@ -739,10 +788,15 @@ queue_item_for_detection() {
 
     if [[ "$http_code" == "200" || "$http_code" == "202" || "$http_code" == "204" ]]; then
         log_worker "[QUEUE:${step_label}] Started fallback marker detection for ${display_name} (${content_id})"
+        if [[ -n "${TRANSIENT_RETRY_MAP[$content_id]+x}" ]]; then
+            unset 'TRANSIENT_RETRY_MAP[$content_id]'
+            write_transient_retries
+        fi
         mark_item_attempted "$content_id"
         sleep "$QUEUE_PACING_SECONDS"
-    elif [[ "$http_code" == "429" || "$http_code" == "503" ]]; then
-        log_worker "[BACKOFF:${step_label}] Silo queue busy (HTTP ${http_code}) on ${display_name} (${content_id}) — waiting 10s"
+    elif is_transient_http_code "$http_code"; then
+        handle_transient_http "$step_label" "$content_id" "$display_name" "$http_code"
+        [[ "$http_code" == "429" || "$http_code" == "503" ]] && sleep 10
         sleep 10
     else
         log_worker "[SKIP:${step_label}] HTTP ${http_code} for ${display_name} (${content_id}) — marking attempted"
@@ -769,15 +823,15 @@ run_step1_new_arrivals() {
     local rows
     rows=$(docker exec -u "$SILO_DB_USER" "$SILO_CONTAINER" psql -U "$SILO_DB_USER" -d "$SILO_DB_NAME" -t -A -F'|' -c "
         SELECT
-            content_id,
-            COALESCE(NULLIF(title, ''), regexp_replace(file_path, '^.*/', '')),
+            COALESCE(episode_id, content_id),
+            COALESCE(NULLIF(base_title, ''), regexp_replace(file_path, '^.*/', '')),
             file_path,
             created_at::text
         FROM media_files
-        WHERE (content_id LIKE 'movie-%' OR content_id LIKE 'episode-%')
+        WHERE (content_id LIKE 'movie-%' OR episode_id IS NOT NULL)
           AND file_path IS NOT NULL
           AND (
-              (content_id LIKE 'episode-%' AND (intro_start IS NULL OR credits_start IS NULL))
+              (episode_id IS NOT NULL AND (intro_start IS NULL OR credits_start IS NULL))
               OR (
                   content_id LIKE 'movie-%'
                   AND (
@@ -842,8 +896,8 @@ run_step2_watched_items() {
         local match_rows
         match_rows=$(docker exec -u "$SILO_DB_USER" "$SILO_CONTAINER" psql -U "$SILO_DB_USER" -d "$SILO_DB_NAME" -t -A -F'|' -c "
             SELECT
-                content_id,
-                COALESCE(NULLIF(title, ''), regexp_replace(file_path, '^.*/', '')),
+                COALESCE(episode_id, content_id),
+                COALESCE(NULLIF(base_title, ''), regexp_replace(file_path, '^.*/', '')),
                 file_path
             FROM media_files
             WHERE file_path IS NOT NULL
@@ -878,15 +932,15 @@ run_step3_backlog() {
         rows=$(docker exec -u "$SILO_DB_USER" "$SILO_CONTAINER" psql -U "$SILO_DB_USER" -d "$SILO_DB_NAME" -t -A -F'|' -c "
             SELECT
                 id,
-                content_id,
+                COALESCE(episode_id, content_id),
                 COALESCE(NULLIF(base_title, ''), regexp_replace(file_path, '^.*/', '')),
                 file_path
             FROM media_files
             WHERE id > ${BACKLOG_LAST_ID:-0}
-              AND (content_id LIKE 'movie-%' OR content_id LIKE 'episode-%')
+              AND (content_id LIKE 'movie-%' OR episode_id IS NOT NULL)
               AND file_path IS NOT NULL
               AND (
-                  (content_id LIKE 'episode-%' AND (intro_start IS NULL OR credits_start IS NULL))
+                  (episode_id IS NOT NULL AND (intro_start IS NULL OR credits_start IS NULL))
                   OR (
                       content_id LIKE 'movie-%'
                       AND (
@@ -935,6 +989,7 @@ run_worker_loop() {
     trap 'rm -f "$WORKER_PID_FILE"; flock -u 8 2>/dev/null || true' EXIT INT TERM HUP
 
     load_watermarks
+    load_transient_retries
     seed_attempted_cache_from_db
     log_worker "[WORKER] Started background marker worker (PID: $$, IFD job name: '${IFD_JOB_NAME}', cached completed IDs: ${#ATTEMPTED_MAP[@]})."
 
@@ -1007,6 +1062,16 @@ else
 fi
 
 log_console "[ACTIVE] Inside schedule window (${win_label}), no active streams (Active Silo marker workers: ${marker_workers})."
+
+CURRENT_WINDOW_ID="$(date +%Y-%m-%d)"
+if [[ -n "${CURRENT_WINDOW_ID:-}" && "${CURRENT_WINDOW_ID}" != "${LAST_WINDOW_ID:-}" ]]; then
+    if is_worker_running >/dev/null 2>&1; then
+        log_console "[WINDOW] New schedule window (${CURRENT_WINDOW_ID}) — restarting worker so Step 1 runs first."
+        stop_background_worker
+    fi
+    LAST_WINDOW_ID="${CURRENT_WINDOW_ID}"
+    save_state
+fi
 
 if running_pid=$(is_worker_running); then
     uptime_str=$(get_worker_uptime "$running_pid")
